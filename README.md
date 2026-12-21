@@ -1,32 +1,36 @@
-# Document Intake Assistant
+# DocuMind AI *(evolving from Document Intake Assistant)*
 
-A conversational web application that collects structured information from a user and generates a fictional Personal Wishes Document.
+> **Current Status:** **Milestone 1 (Foundation — in review)** complete.
+> **Architecture Blueprint:** [docs/architecture/documind-architecture.md](docs/architecture/documind-architecture.md)
 
-The application combines a React frontend, FastAPI backend, structured state management, LLM-based natural-language extraction, validation, and deterministic document generation.
+DocuMind AI is evolving from the **Document Intake Assistant** prototype into a hybrid local/cloud **legal and contract document intelligence platform** built as a modular monolith: FastAPI, Celery, PostgreSQL 16 + `pgvector`, Redis 7, SeaweedFS (S3-compatible local storage) / AWS S3, Docling + OCR, LangGraph, and React/TypeScript/`shadcn/ui`.
 
-> **Disclaimer:** This project generates a fictional document for demonstration purposes only. It is not legal advice and should not be used as a real legal document.
+The currently running application preserves the original conversational Personal Wishes Document intake workflow under **`/api/legacy/chat`** while DocuMind AI `/api/v1` capabilities are implemented incrementally.
+
+> **Disclaimer:** This project currently generates a fictional document for demonstration purposes only. Future DocuMind AI outputs will be AI-assisted review aids, not legal advice, and should not replace qualified legal counsel.
 
 ---
 
-## Features
+## Current Features (Legacy Baseline Preserved)
 
-- Conversational multi-turn document intake
-- Natural-language extraction using an LLM
-- Explicit structured state as the source of truth
+- Conversational multi-turn document intake (`/api/legacy/chat`)
+- Natural-language extraction using an LLM (`GeminiLLMProvider` or deterministic `MockLLMProvider`)
+- Explicit structured state as the source of truth (`WishesState`)
 - Correction of previously supplied information
 - Clarification for ambiguous or incomplete responses
 - Validation of LLM output before state updates
 - Live structured-information preview
 - Live generated document preview
-- Graceful AI/provider error handling
+- Graceful AI/provider error handling (`400`, `404`, `502`)
 - Session-based conversations
 - Deterministic document generation
-- Mock LLM provider for testing/development
-- Automated backend tests
+- Typed environment configuration (`pydantic-settings`) defaulting safely to `LLM_PROVIDER=mock`
+- Structured JSON logging restricted to an explicit allowlist of non-sensitive fields
+- Automated backend tests (40 original baseline tests + Milestone 0 tests)
 
 ---
 
-## Architecture
+## Current Architecture
 
 ```text
                     React Frontend
@@ -36,10 +40,11 @@ The application combines a React frontend, FastAPI backend, structured state man
             Chat      State Panel   Document
                                       Preview
                          |
-                      HTTP API
+                HTTP API (/api/legacy/chat)
                          |
                          v
                   FastAPI Backend
+            (Config + Structured JSON Logging)
                          |
         -------------------------------------
         |          |          |             |
@@ -51,229 +56,244 @@ The application combines a React frontend, FastAPI backend, structured state man
         |     (Pydantic)
         |
         v
-   LLM Provider
-   /        \
-Gemini      Mock
+   LLM Provider Factory
+   /                  \
+Mock (default)       Gemini
                          |
                          v
                  Document Generator
-Core Design Principle
+```
 
-The LLM is responsible for understanding natural language.
+### Core Design Principle
 
-The backend is responsible for controlling application state.
-
-The structured Pydantic state is the source of truth.
-
-The document is generated from the structured state rather than directly from conversation history.
+- The LLM is responsible for understanding natural language.
+- The backend is responsible for controlling application state.
+- The structured Pydantic state is the source of truth.
+- The document is generated from the structured state rather than directly from conversation history.
 
 This prevents conversation history from becoming the authoritative representation of the user's information.
 
-Tech Stack
-Frontend
-React
-Vite
-Tailwind CSS
-JavaScript
-Fetch API
-Backend
-Python
-FastAPI
-Pydantic
-Uvicorn
-python-dotenv
-httpx
-AI
-Gemini LLM
-Provider abstraction
-Deterministic mock provider for testing
-Testing
-Pytest
-Project Structure
+---
+
+## Tech Stack
+
+### Current (Milestone 0)
+- **Frontend:** React, Vite, Tailwind CSS, JavaScript, Fetch API
+- **Backend:** Python 3.12, FastAPI, Pydantic v2, pydantic-settings, Uvicorn, python-dotenv, httpx
+- **AI:** `google-genai` (Gemini, configurable `LLM_MODEL` defaulting to `gemini-2.5-flash`), provider abstraction, deterministic `MockLLMProvider` (default)
+- **Testing:** Pytest
+
+### Target Stack (Approved for Subsequent Milestones)
+- See [docs/architecture/documind-architecture.md](docs/architecture/documind-architecture.md) for the full approved Milestone 0–9 roadmap (PostgreSQL 16 + `pgvector`, Celery + Redis 7, Docling + OCR, LangGraph, SeaweedFS/S3, React/TypeScript/`shadcn/ui`, Playwright, Docker Compose, AWS).
+
+### Local Infrastructure (Docker Compose)
+
+```bash
+cp .env.example .env
+# Populate POSTGRES_PASSWORD, APP_DB_PASSWORD, S3_ACCESS_KEY, S3_SECRET_KEY, and JWT_SECRET_KEY
+docker compose up --build
+```
+
+Local object storage uses **SeaweedFS** (`chrislusf/seaweedfs:4.58`, pinned) with its S3-compatible gateway (`http://localhost:8333`, internal `http://seaweedfs:8333`). Credentials are loaded strictly from `S3_ACCESS_KEY` / `S3_SECRET_KEY` with **no anonymous identity** (buckets and objects are private by default). The `storage-init` service reuses the backend image and `boto3` `S3CompatibleStorageService.ensure_bucket()` to create the bucket idempotently before `backend` and `worker` start.
+
+---
+
+## Repository Structure
+
+```text
 DocumentIntakeAssistant/
-│
 ├── backend/
 │   ├── app/
 │   │   ├── api/
 │   │   │   ├── __init__.py
-│   │   │   └── chat.py
-│   │   │
+│   │   │   └── chat.py              # Legacy intake route (/api/legacy/chat)
+│   │   ├── core/
+│   │   │   ├── __init__.py
+│   │   │   ├── config.py            # Typed pydantic-settings configuration
+│   │   │   └── logging.py           # Allowlisted structured JSON logger
 │   │   ├── models/
 │   │   │   ├── __init__.py
 │   │   │   ├── chat.py
 │   │   │   ├── llm.py
 │   │   │   └── state.py
-│   │   │
 │   │   ├── prompts/
 │   │   │   ├── __init__.py
-│   │   │   └── intake_prompt.py
-│   │   │
+│   │   │   └── extraction.py        # Shared extraction system prompt
 │   │   ├── services/
 │   │   │   ├── __init__.py
 │   │   │   ├── conversation.py
 │   │   │   ├── document_generator.py
-│   │   │   ├── llm_service.py
-│   │   │   ├── session_manager.py
+│   │   │   ├── llm_service.py       # LLMProvider, Gemini, Mock, factory
+│   │   │   ├── session_manager.py   # Delegates updates to StateManager
 │   │   │   └── state_manager.py
-│   │   │
 │   │   ├── __init__.py
-│   │   └── main.py
-│   │
+│   │   └── main.py                  # FastAPI app factory & /health
 │   ├── tests/
-│   │   ├── fixtures/
-│   │   ├── test_api.py
-│   │   ├── test_conversation.py
-│   │   ├── test_document.py
-│   │   ├── test_llm_validation.py
-│   │   ├── test_state.py
-│   │   └── test_state_manager.py
-│   │
-│   ├── .env
+│   │   ├── test_conversation.py     # 13 tests
+│   │   ├── test_document.py         # 7 tests
+│   │   ├── test_llm_service.py      # 4 tests
+│   │   ├── test_llm_validation.py   # 6 tests
+│   │   ├── test_session_manager.py  # 10 tests
+│   │   └── test_m0_baseline.py      # M0 config, logging, factory & API tests
 │   ├── .env.example
 │   ├── .gitignore
+│   ├── pytest.ini
 │   └── requirements.txt
-│
 ├── frontend/
 │   ├── public/
 │   ├── src/
 │   │   ├── components/
 │   │   │   ├── Chat.jsx
 │   │   │   ├── DocumentPreview.jsx
-│   │   │   ├── Header.jsx
 │   │   │   └── StatePanel.jsx
-│   │   │
 │   │   ├── services/
-│   │   │   └── api.js
-│   │   │
-│   │   ├── App.jsx
+│   │   │   └── api.js               # Reads VITE_API_BASE_URL -> /api/legacy/chat
 │   │   ├── App.css
+│   │   ├── App.jsx
 │   │   ├── index.css
 │   │   └── main.jsx
-│   │
+│   ├── .env.example
+│   ├── .gitignore
+│   ├── eslint.config.js
+│   ├── index.html
 │   ├── package.json
-│   ├── vite.config.js
-│   └── ...
-│
+│   └── vite.config.js
 ├── docs/
+│   ├── architecture/
+│   │   └── documind-architecture.md
 │   └── AI_LOG.md
-│
 ├── .gitignore
 └── README.md
-Prerequisites
+```
 
-Install the following:
+---
 
-Python 3.10+
-Node.js 18+
-npm
-A Gemini API key
-Backend Setup
+## Prerequisites
 
-Open a terminal in the backend directory:
+- Python 3.10+ (tested on Python 3.12)
+- Node.js 18+ and npm
+- Optional: a Gemini API key (only required when `LLM_PROVIDER=gemini`)
 
+---
+
+## Backend Setup
+
+```bash
 cd backend
+python3 -m venv .venv
 
-Create a virtual environment:
+# macOS / Linux:
+source .venv/bin/activate
 
-python -m venv venv
+# Windows (PowerShell):
+.\.venv\Scripts\Activate.ps1
 
-Activate it on Windows:
+pip install -r requirements.txt
+```
 
-.\venv\Scripts\Activate.ps1
+### Environment Variables
 
-If PowerShell activation is unavailable, the virtual environment can still be used directly:
+Create `backend/.env` from `backend/.env.example`.
 
-.\venv\Scripts\python.exe
+By default, the backend uses **`LLM_PROVIDER=mock`**, so it starts and passes all tests without a `GEMINI_API_KEY`.
 
-Install dependencies:
+To enable Gemini cloud extraction:
 
-.\venv\Scripts\python.exe -m pip install -r requirements.txt
-Environment Variables
-
-Create:
-
-backend/.env
-
-Add:
-
+```env
+LLM_PROVIDER=gemini
+LLM_MODEL=gemini-2.5-flash
 GEMINI_API_KEY=your_gemini_api_key_here
+```
 
-Never commit .env to Git.
+Never commit `.env` files or API keys to Git.
 
-An example configuration is provided in:
+### Run the Backend
 
-backend/.env.example
-Run the Backend
+From `backend/`:
 
-From:
+```bash
+uvicorn app.main:app --reload
+```
 
-backend/
+- Backend URL: `http://127.0.0.1:8000`
+- Health check: `http://127.0.0.1:8000/health`
+- Swagger docs: `http://127.0.0.1:8000/docs`
 
-run:
+---
 
-.\venv\Scripts\python.exe -m uvicorn app.main:app --reload
+## Frontend Setup
 
-The backend will run at:
-
-http://127.0.0.1:8000
-
-Health check:
-
-http://127.0.0.1:8000/health
-
-Swagger API documentation:
-
-http://127.0.0.1:8000/docs
-Frontend Setup
-
-Open another terminal:
-
+```bash
 cd frontend
-
-Install dependencies:
-
+cp .env.example .env
 npm install
-
-Start the development server:
-
 npm run dev
+```
 
-The frontend will normally be available at:
+Frontend runs at `http://localhost:5173`. Set `VITE_API_BASE_URL` in `frontend/.env` if the backend runs on a different origin.
 
-http://localhost:5173
-Running Tests
+---
 
-From the backend directory:
+## Running Tests
 
-.\venv\Scripts\python.exe -m pytest -q
+From `backend/`:
 
-The current test suite contains automated tests covering:
+```bash
+.venv/bin/python -m pytest -v
+```
 
-State model behavior
-State updates
-Corrections
-Conversation flow
-Missing information
-Document generation
-LLM response validation
-Ambiguous/clarification responses
-API behavior
-Error handling
+### Testing Strategy
 
-Current result:
+Tests use deterministic assertions and the mock LLM provider so CI and local checks never depend on external APIs:
 
-40 passed
-API
-POST /chat
+```text
+State & Session
+├── Initial state & isolation
+├── Field updates (including has_additional_wishes)
+└── Corrections
+
+Conversation
+├── Missing fields
+├── Complete state
+└── Additional wishes
+
+LLM & Validation
+├── Valid response
+├── Malformed response
+├── Wrong field types
+└── Clarification response
+
+Document Generation
+├── Partial document
+├── Complete document
+└── Explicitly empty sections
+
+M0 Configuration, Logging & Legacy API
+├── Default mock provider without GEMINI_API_KEY
+├── Explicit Gemini requires GEMINI_API_KEY
+├── Allowlisted JSON logging (drops sensitive extra fields)
+├── /health response safety
+└── /api/legacy/chat (new session, 400 empty, 404 missing)
+```
+
+---
+
+## Legacy API
+
+### `POST /api/legacy/chat`
 
 Processes a user message and returns the updated conversation state.
 
-Request
+**Request**
+```json
 {
   "session_id": null,
   "message": "My name is Sarthak Patil."
 }
-Response
+```
+
+**Response**
+```json
 {
   "session_id": "example-session-id",
   "assistant_message": "What is your home address?",
@@ -293,50 +313,38 @@ Response
   },
   "document": "..."
 }
-Conversation Flow
+```
+
+### `GET /health`
+
+Returns service health, environment name, and active `llm_provider` without exposing secrets.
+
+---
+
+## Conversation Flow
 
 A typical conversation looks like:
 
-User:
-My name is Sarthak Patil.
+```text
+User:      My name is Sarthak Patil.
+Assistant: What is your home address?
+User:      My address is ...
+Assistant: Should this document cover your assets worldwide?
+User:      Yes.
+Assistant: Do you have any children?
+User:      No.
+Assistant: Who would you like to name as your executor?
+```
 
-Assistant:
-What is your home address?
+Users can also supply multiple pieces of information in one message (for example, `"My name is Sarthak Patil and I don't have any children."`). The system extracts the available fields and continues asking for what is still missing.
 
-User:
-My address is ...
+---
 
-Assistant:
-Should this document cover your assets worldwide?
+## State Management
 
-User:
-Yes.
+The application maintains structured state using Pydantic models:
 
-Assistant:
-Do you have any children?
-
-User:
-No.
-
-Assistant:
-Who would you like to name as your executor?
-
-...
-
-The user can also provide multiple pieces of information in a single message.
-
-For example:
-
-My name is Sarthak Patil and I don't have any children.
-
-The system extracts the available fields and continues with the information that is still missing.
-
-State Management
-
-The application maintains a structured state using Pydantic models.
-
-Example:
-
+```python
 class WishesState(BaseModel):
     full_name: Optional[str] = None
     home_address: Optional[str] = None
@@ -347,289 +355,85 @@ class WishesState(BaseModel):
     specific_gifts: Optional[list[str]] = None
     has_additional_wishes: Optional[bool] = None
     additional_wishes: Optional[str] = None
+```
 
-The state has explicit semantics:
+Explicit semantics:
+- `None` means unknown or unconfirmed.
+- An empty list (`[]`) represents an explicitly confirmed empty collection.
+- Boolean values represent confirmed yes/no answers.
 
-None means unknown or unconfirmed
-An empty list can represent an explicitly confirmed empty collection
-Boolean values represent confirmed yes/no answers
+Conversation history is not treated as the source of truth.
 
-The conversation history is not treated as the source of truth.
+---
 
-LLM Provider Design
+## LLM Provider Design & Validation
 
-The LLM interaction is hidden behind a provider abstraction.
+LLM interactions sit behind a provider abstraction initialized lazily through `create_llm_provider()`:
 
-Conceptually:
-
+```text
 LLMProvider
-    |
-    +---- GeminiLLMProvider
-    |
-    +---- MockLLMProvider
+    ├── MockLLMProvider    (default; deterministic local/test substitute)
+    └── GeminiLLMProvider  (cloud; enabled via LLM_PROVIDER=gemini)
+```
 
-This makes the application easier to test and allows the underlying model provider to be replaced without changing the rest of the application.
+LLM output is treated as untrusted external input:
 
-The Gemini provider handles natural-language extraction.
+```text
+LLM Response -> Pydantic Validation -> (Invalid => 502 Error)
+                                    -> Validated Updates -> State Manager -> Structured State
+```
 
-The backend then validates the extracted response using Pydantic before applying any updates.
+- **Ambiguity & Clarification:** When a response is ambiguous or contradictory, uncertain data is not applied to state; the assistant asks a clarification question instead.
+- **Corrections:** Updating a previously supplied field overwrites the state value and deterministically regenerates the draft document.
 
-LLM Response Validation
+---
 
-LLM output is treated as untrusted external input.
+## Document Generation
 
-The flow is:
+The document is generated deterministically from `WishesState` — the LLM does not directly write the final document:
 
-LLM Response
-     |
-     v
-Pydantic Validation
-     |
-     +---- Invalid --> Error
-     |
-     v
-Validated Updates
-     |
-     v
-State Manager
-     |
-     v
-Structured State
+```text
+Natural Language -> LLM -> Validated Structured State -> Document Generator -> Draft Document
+```
 
-This prevents malformed model output from directly corrupting application state.
+The generated draft is explicitly labeled as fictional and not legal advice.
 
-Ambiguity and Clarification
+---
 
-When the model determines that a user's response is ambiguous or requires clarification, the application does not apply uncertain information to the state.
+## Error Handling
 
-Instead, it asks a clarification question.
+- **Empty user message:** `400 Bad Request`
+- **Unknown session:** `404 Not Found`
+- **LLM/provider failure or invalid LLM response:** `502 Bad Gateway` with a safe error message (raw provider details and secrets are never returned)
 
-Example:
+---
 
-User:
-I have children.
+## AI-Assisted Development
 
-Assistant:
-What are the names of your children?
+AI coding tools have been used for architecture exploration, code generation, debugging, test generation, API design, UI implementation, and documentation. Usage is recorded in [docs/AI_LOG.md](docs/AI_LOG.md).
 
-This allows the system to distinguish between confirmed information and information that still requires clarification.
+---
 
-Corrections
+## Current Limitations (Addressed in Milestones 1–9)
 
-Users can correct previously supplied information.
+- Legacy sessions are stored in memory (single-process, non-persistent)
+- No authentication, RBAC, or workspace isolation yet
+- No persistent database, object storage, or background workers yet
+- No API rate limiting yet
+- Legacy output is a fictional demo document, not a real legal document
+- No production-grade distributed observability yet
 
-Example:
+---
 
-User:
-My name is Sarthak Patil.
+## Design Decisions
 
-Assistant:
-What is your home address?
+- **Why structured state instead of conversation history?** History is context, not a reliable database. When users correct earlier answers, structured state guarantees one authoritative value.
+- **Why validate LLM output?** Model output is probabilistic and untrusted. Pydantic provides a deterministic boundary before data reaches application state.
+- **Why separate document generation from the LLM?** Deterministic rendering ensures drafts reflect confirmed state without inventing new facts.
+- **Why use a provider abstraction?** It enables switching between `mock`, Gemini, and future local providers (Ollama in Release 2) without changing application logic.
 
-User:
-Actually, my full name is Sarthak Rajesh Patil.
+---
 
-The structured state is updated with the corrected value.
+## License
 
-The generated document is then regenerated from the latest state.
-
-Document Generation
-
-The document is generated deterministically from WishesState.
-
-The LLM does not directly generate the final document.
-
-The flow is:
-
-Natural Language
-      |
-      v
-      LLM
-      |
-      v
-Validated Structured State
-      |
-      v
-Document Generator
-      |
-      v
-Draft Document
-
-The generated document is explicitly labelled as a fictional draft and not legal advice.
-
-Error Handling
-
-The backend handles several failure scenarios.
-
-Empty user message
-
-Returns:
-
-400 Bad Request
-Unknown session
-
-Returns:
-
-404 Not Found
-LLM/provider failure
-
-Returns:
-
-502 Bad Gateway
-
-The user receives a safe error message rather than raw provider details.
-
-Invalid LLM response
-
-The response is validated before any state update is applied.
-
-Testing Strategy
-
-The test suite uses deterministic tests and a mock LLM provider where possible.
-
-Important test categories include:
-
-State
-├── Initial state
-├── Field updates
-└── Corrections
-
-Conversation
-├── Missing fields
-├── Complete state
-└── Additional wishes
-
-LLM
-├── Valid response
-├── Malformed response
-├── Wrong field types
-└── Clarification response
-
-Document
-├── Partial document
-├── Complete document
-└── Explicitly empty sections
-
-API
-├── New session
-├── Existing session
-├── Invalid session
-├── Empty message
-└── Provider errors
-
-Run all tests with:
-
-.\venv\Scripts\python.exe -m pytest -q
-AI-Assisted Development
-
-AI coding tools were used during development for:
-
-Architecture exploration
-Code generation
-Debugging
-Test generation
-API design
-UI implementation
-Documentation assistance
-
-The development process and AI usage are documented separately in:
-
-docs/AI_LOG.md
-Current Limitations
-
-This is an engineering assignment/demo application rather than a production system.
-
-Current limitations include:
-
-Sessions are stored in memory
-No user authentication
-No persistent database
-API rate limiting is not implemented
-The generated document is not a legally valid document
-The application depends on an external LLM provider when Gemini is enabled
-No production-grade observability
-No distributed session management
-Production Improvements
-
-If this application were developed for production, possible improvements would include:
-
-Persistence
-
-Replace the in-memory session manager with a persistent database such as PostgreSQL.
-
-Authentication
-
-Add secure authentication and authorization.
-
-Security
-Secure secret management
-Rate limiting
-Request validation
-Audit logging
-Encryption where appropriate
-Stronger protection of user-provided information
-LLM Reliability
-Structured output enforcement
-Provider retries with backoff
-Timeouts
-Circuit breakers
-Provider fallback
-Better observability of extraction failures
-Scalability
-Stateless backend instances
-Shared persistent session storage
-Background processing where appropriate
-Horizontal scaling
-Document Generation
-
-Add a production-grade document generation pipeline and, if required, PDF export.
-
-Monitoring
-
-Add:
-
-Structured logs
-Metrics
-Error tracking
-Request tracing
-LLM latency/token monitoring
-Design Decisions
-Why structured state instead of conversation history?
-
-Conversation history is useful context but is not a reliable database.
-
-A user may correct an earlier answer, and relying on conversation history alone makes it harder to determine which value is currently confirmed.
-
-The structured state provides one authoritative representation of the latest confirmed information.
-
-Why validate LLM output?
-
-LLM output is probabilistic and should be treated as untrusted input.
-
-Pydantic validation gives the application a deterministic boundary between model output and application state.
-
-Why separate document generation from the LLM?
-
-The final document should accurately reflect the confirmed structured state.
-
-Generating it deterministically avoids introducing new facts during document generation.
-
-Why use a provider abstraction?
-
-It allows the application to replace Gemini with another provider or a deterministic mock without changing the application logic.
-
-License
-
-This project was created as a technical assignment/demo project.
-
-
-After saving with **Ctrl + S**, run:
-
-```powershell
-Get-Content README.md -TotalCount 10
-
-You should see:
-
-# Document Intake Assistant
-
-A conversational web application...             
+This project was created as a technical engineering project/demo.

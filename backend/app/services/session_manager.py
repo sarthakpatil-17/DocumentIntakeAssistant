@@ -2,6 +2,7 @@ from uuid import uuid4
 
 from app.models.llm import WishesUpdates
 from app.models.state import WishesState
+from app.services.state_manager import StateManager
 
 
 class Session:
@@ -99,41 +100,8 @@ class SessionManager:
         """
 
         session = self.get_session(session_id)
-
-        if updates.full_name is not None:
-            session.state.full_name = updates.full_name
-
-        if updates.home_address is not None:
-            session.state.home_address = updates.home_address
-
-        if updates.covers_worldwide_assets is not None:
-            session.state.covers_worldwide_assets = (
-                updates.covers_worldwide_assets
-            )
-
-        if updates.has_children is not None:
-            session.state.has_children = updates.has_children
-
-        if updates.children is not None:
-            session.state.children = list(updates.children)
-
-        if updates.executor is not None:
-            if updates.executor.name is not None:
-                session.state.executor.name = updates.executor.name
-
-            if updates.executor.relationship is not None:
-                session.state.executor.relationship = (
-                    updates.executor.relationship
-                )
-
-        if updates.specific_gifts is not None:
-            session.state.specific_gifts = list(
-                updates.specific_gifts
-            )
-
-        if updates.additional_wishes is not None:
-            session.state.additional_wishes = (
-                updates.additional_wishes
-            )
-
+        session.state = StateManager().apply_updates(
+            session.state,
+            updates,
+        )
         return session.state

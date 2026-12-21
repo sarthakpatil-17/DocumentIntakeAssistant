@@ -329,8 +329,11 @@ const fields = [
     }
   
     if (field.key === "has_additional_wishes") {
-      return state.has_additional_wishes !== null &&
-        state.has_additional_wishes !== undefined;
+      return (
+        (state.has_additional_wishes !== null &&
+          state.has_additional_wishes !== undefined) ||
+        Boolean(state.additional_wishes)
+      );
     }
   
     return (

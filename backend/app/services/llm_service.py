@@ -7,8 +7,10 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
+from app.core.config import Settings, get_settings
 from app.models.llm import LLMExtractionResponse, WishesUpdates
 from app.models.state import Executor
+from app.prompts.extraction import EXTRACTION_SYSTEM_PROMPT
 
 
 load_dotenv()
@@ -52,20 +54,22 @@ class GeminiLLMProvider(LLMProvider):
     def __init__(
         self,
         api_key: str | None = None,
-        model: str = "gemini-3.6-flash",
+        model: str | None = None,
     ) -> None:
-        self.api_key = api_key or os.getenv("GEMINI_API_KEY")
+        settings = get_settings()
+        self.api_key = api_key or settings.gemini_api_key or os.getenv("GEMINI_API_KEY")
 
         if not self.api_key:
             raise ValueError("GEMINI_API_KEY is not configured.")
 
         self.client = genai.Client(api_key=self.api_key)
-        self.model = model
+        self.model = model or settings.llm_model
 
     def extract(self, user_message: str) -> LLMExtractionResponse:
         """Extract structured information from a user message using Gemini."""
 
-        prompt = f"""
+        prompt = f"""{EXTRACTION_SYSTEM_PROMPT}
+
 You are the information-extraction component of a fictional
 Personal Wishes Document intake application.
 
@@ -580,3 +584,20 @@ class MockLLMProvider(LLMProvider):
             for part in parts
             if part.strip(" .")
         ]
+
+
+def create_llm_provider(settings: Settings | None = None) -> LLMProvider:
+    """Instantiate the configured LLM provider lazily from application settings."""
+    cfg = settings or get_settings()
+    provider = cfg.llm_provider.lower()
+
+    if provider == "mock":
+        return MockLLMProvider()
+
+    if provider == "gemini":
+        return GeminiLLMProvider(
+            api_key=cfg.gemini_api_key,
+            model=cfg.llm_model,
+        )
+
+    raise ValueError(f"Unsupported LLM_PROVIDER: {cfg.llm_provider!r}")
