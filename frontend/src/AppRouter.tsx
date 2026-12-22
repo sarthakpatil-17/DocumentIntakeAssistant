@@ -9,7 +9,9 @@ import { DashboardPage } from "@/pages/DashboardPage";
 import { DocumentsPage } from "@/pages/DocumentsPage";
 import { LoginPage } from "@/pages/LoginPage";
 import { MembersPage } from "@/pages/MembersPage";
+import { QAPage } from "@/pages/QAPage";
 import { RegisterPage } from "@/pages/RegisterPage";
+import { SearchPage } from "@/pages/SearchPage";
 
 export function AppRouter() {
   return (
@@ -24,6 +26,8 @@ export function AppRouter() {
             <Route element={<AppLayout />}>
               <Route path="/" element={<DashboardPage />} />
               <Route path="/documents" element={<DocumentsPage />} />
+              <Route path="/search" element={<SearchPage />} />
+              <Route path="/qa" element={<QAPage />} />
               <Route path="/members" element={<MembersPage />} />
               <Route path="/audit-logs" element={<AuditLogsPage />} />
             </Route>

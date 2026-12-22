@@ -17,6 +17,7 @@ httpx==0.28.1
 idna==3.20
 iniconfig==2.3.0
 packaging==26.3
+pgvector==0.5.1
 pluggy==1.6.0
 psycopg[binary]>=3.2.0,<4.0.0
 pydantic==2.13.5
@@ -24,8 +25,10 @@ pydantic-settings>=2.7.0,<3.0.0
 pydantic_core==2.46.5
 Pygments==2.21.0
 PyJWT>=2.9.0,<3.0.0
+pypdf>=5.0.0,<6.0.0
 pytest==9.1.1
 python-dotenv==1.2.3
+python-multipart>=0.0.18,<1.0.0
 redis==6.4.0
 sqlalchemy>=2.0.36,<3.0.0
 starlette==1.6.0

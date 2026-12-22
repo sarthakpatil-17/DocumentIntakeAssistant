@@ -14,13 +14,18 @@ class Session:
 
 
 class SessionManager:
-    """Manages in-memory intake sessions."""
+    """Manages bounded in-memory intake sessions."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_sessions: int = 1000) -> None:
         self._sessions: dict[str, Session] = {}
+        self._max_sessions = max(1, max_sessions)
 
     def create_session(self) -> str:
         """Create a new intake session and return its ID."""
+
+        if len(self._sessions) >= self._max_sessions:
+            oldest_key = next(iter(self._sessions))
+            self._sessions.pop(oldest_key, None)
 
         session_id = str(uuid4())
 

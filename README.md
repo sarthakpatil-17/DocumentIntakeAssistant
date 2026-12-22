@@ -1,6 +1,6 @@
 # DocuMind AI *(evolving from Document Intake Assistant)*
 
-> **Current Status:** **Milestone 1 (Foundation — in review)** complete.
+> **Current Status:** **Milestone 7 (Production Readiness & Stabilization)** — M0–M6.3 implemented and stabilized.
 > **Architecture Blueprint:** [docs/architecture/documind-architecture.md](docs/architecture/documind-architecture.md)
 
 DocuMind AI is evolving from the **Document Intake Assistant** prototype into a hybrid local/cloud **legal and contract document intelligence platform** built as a modular monolith: FastAPI, Celery, PostgreSQL 16 + `pgvector`, Redis 7, SeaweedFS (S3-compatible local storage) / AWS S3, Docling + OCR, LangGraph, and React/TypeScript/`shadcn/ui`.
@@ -95,6 +95,43 @@ docker compose up --build
 ```
 
 Local object storage uses **SeaweedFS** (`chrislusf/seaweedfs:4.58`, pinned) with its S3-compatible gateway (`http://localhost:8333`, internal `http://seaweedfs:8333`). Credentials are loaded strictly from `S3_ACCESS_KEY` / `S3_SECRET_KEY` with **no anonymous identity** (buckets and objects are private by default). The `storage-init` service reuses the backend image and `boto3` `S3CompatibleStorageService.ensure_bucket()` to create the bucket idempotently before `backend` and `worker` start.
+
+### Database Migrations
+
+Alembic migrations live in `backend/alembic/versions/` (`0001_m1_foundation` through `0004_m5_hybrid_search`):
+
+```bash
+# Via Docker Compose (recommended; runs automatically via the `migrate` service)
+docker compose exec backend alembic current
+
+# Or locally against a configured DATABASE_URL
+cd backend
+.venv/bin/alembic upgrade head
+.venv/bin/alembic current
+```
+
+### Operational Health & Production Deployment Prerequisites (Milestone 7)
+
+- **Health Endpoints:**
+  - Backend liveness: `GET /health/live` (returns `200` while process is up)
+  - Backend readiness: `GET /health/ready` (checks PostgreSQL, Redis, and object storage; returns `200` when ready or `503` when degraded/unconfigured)
+  - Frontend liveness: `GET /healthz` (served by Nginx)
+  - Worker liveness: `celery -A app.worker.celery_app:celery_app inspect ping --timeout=5`
+- **Production Configuration Safeguards (`APP_ENV=production`):**
+  - Startup fails fast if `DEBUG=true`, `JWT_SECRET_KEY` is missing or `< 32` characters, `DATABASE_URL` or `REDIS_URL` is empty, `REFRESH_COOKIE_SECURE=false`, or `CORS_ALLOWED_ORIGINS` contains `*`.
+  - Auth endpoints (`/api/v1/auth/login`, `/register`, `/refresh`) enforce Redis-backed fixed-window rate limiting (`AUTH_RATE_LIMIT_ENABLED=true`, configurable thresholds, `429` + `Retry-After`) and only trust `X-Forwarded-For` when `TRUST_PROXY_HEADERS=true`.
+  - Configure TLS termination (reverse proxy / load balancer), non-localhost `CORS_ALLOWED_ORIGINS`, `ALLOW_PUBLIC_REGISTRATION=false` (if invite-only), AWS S3 with IAM role (`STORAGE_USE_IAM=true`), managed PostgreSQL/Redis backups, and centralized log aggregation before public deployment.
+  - Never expose SeaweedFS master/filer ports (`9333`, `8888`) or S3 port (`8333`) publicly in production.
+  - Never run `docker compose down -v` in environments with persistent data.
+
+### Document Ingestion, Parsing & OCR (Milestone 2)
+
+- **Upload & Download Proxy:** `POST /api/v1/workspaces/{wid}/documents/upload` enforces chunked 25 MB size limits, `.pdf`/`.docx` extension + MIME alignment, magic-byte checks, PDF encryption & 200-page limits, and DOCX ZIP-bomb/macro/path-traversal guards before storing privately in SeaweedFS. `GET .../versions/{vid}/file` streams downloads safely through the API (`Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`) without exposing raw SeaweedFS URLs or credentials.
+- **Worker-Only Parser Dependencies:** `backend/Dockerfile` uses `ARG INSTALL_PARSER=false` so the FastAPI image stays lean; only `worker` builds with `INSTALL_PARSER=true`, installing `backend/requirements-parser.txt` (`docling==2.159.1`, `rapidocr-onnxruntime==1.4.4`) plus `tesseract-ocr`, `tesseract-ocr-eng`, `poppler-utils`, `libgl1`, and `libglib2.0-0`. Model weights cache in the `docling_models_cache` Docker volume.
+- **Digital-First Parsing + OCR Fallback:** Digital PDFs are parsed with `do_ocr=False` first; OCR triggers deterministically only when average non-whitespace chars/page `< OCR_MIN_CHARS_PER_PAGE` (50) or an image page has `< 20` chars. Primary OCR is **RapidOCR**, falling back automatically to **Tesseract CLI** if RapidOCR fails or returns empty text.
+- **Idempotent Celery Lifecycle:** `documind.documents.parse_version` uses atomic DB lease claiming (`processing_run_id`, `processing_lease_owner`, `processing_lease_expires_at`), transactional page/block replacement, exponential backoff auto-retries (max 2 for transient errors), and stale-job recovery (`>= 10 min`).
+- **Status, Parsed & Retry APIs:** `GET .../status`, `GET .../parsed` (`409` until `completed`; supports `?page=`, `?block_type=`, `?limit=`, `?offset=`), and `POST .../retry` (`admin`/`reviewer`/`analyst`).
+- **Embedding Gate:** `document_chunks` and `vector(768)` remain intentionally deferred until live `gemini-embedding-001` API verification succeeds.
 
 ---
 

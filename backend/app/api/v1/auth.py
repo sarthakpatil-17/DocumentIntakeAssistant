@@ -4,12 +4,14 @@ from typing import Optional
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_client_ip, get_current_user, get_request_id
 from app.core.config import get_settings
 from app.core.database import get_db
+from app.core.rate_limit import auth_rate_limiter
 from app.core.security import (
     create_access_token,
     generate_refresh_token,
@@ -116,6 +118,30 @@ def _extract_raw_refresh_token(body_token: Optional[str], request: Request) -> O
     return cookie_token.strip() if cookie_token else None
 
 
+def _enforce_rate_limit(scope: str, request: Request, limit: int) -> None:
+    allowed, retry_after = auth_rate_limiter.check(
+        scope,
+        get_client_ip(request) or "unknown",
+        limit=limit,
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many requests. Please wait and try again.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+
+def _unauthorized_and_clear_refresh_cookie(detail: str) -> JSONResponse:
+    settings = get_settings()
+    resp = JSONResponse(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        content={"detail": detail},
+    )
+    resp.delete_cookie(key=settings.refresh_cookie_name, path="/api/v1/auth")
+    return resp
+
+
 @router.post("/register", response_model=AuthTokenResponse, status_code=status.HTTP_201_CREATED)
 def register(
     payload: RegisterRequest,
@@ -124,6 +150,7 @@ def register(
     db: Session = Depends(get_db),
 ) -> AuthTokenResponse:
     settings = get_settings()
+    _enforce_rate_limit("register", request, settings.auth_register_rate_limit)
     if not settings.allow_public_registration:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -200,6 +227,7 @@ def login(
     response: Response,
     db: Session = Depends(get_db),
 ) -> AuthTokenResponse:
+    _enforce_rate_limit("login", request, get_settings().auth_login_rate_limit)
     normalized_email = str(payload.email).strip().lower()
     user = db.execute(select(User).where(User.email == normalized_email)).scalar_one_or_none()
     if user is None or not user.is_active or not verify_password(payload.password, user.password_hash):
@@ -255,7 +283,8 @@ def refresh(
     request: Request,
     response: Response,
     db: Session = Depends(get_db),
-) -> AuthTokenResponse:
+) -> AuthTokenResponse | JSONResponse:
+    _enforce_rate_limit("refresh", request, get_settings().auth_refresh_rate_limit)
     raw_token = _extract_raw_refresh_token(payload.refresh_token, request)
     if not raw_token:
         raise HTTPException(
@@ -265,13 +294,10 @@ def refresh(
 
     token_hash = hash_refresh_token(raw_token)
     stored = db.execute(
-        select(RefreshToken).where(RefreshToken.token_hash == token_hash)
+        select(RefreshToken).where(RefreshToken.token_hash == token_hash).with_for_update()
     ).scalar_one_or_none()
     if stored is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid refresh token.",
-        )
+        return _unauthorized_and_clear_refresh_cookie("Invalid refresh token.")
 
     now = datetime.now(timezone.utc)
 
@@ -296,27 +322,18 @@ def refresh(
             metadata={"revoked_family": True},
             commit=True,
         )
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Refresh token has been revoked.",
-        )
+        return _unauthorized_and_clear_refresh_cookie("Refresh token has been revoked.")
 
     if _ensure_utc(stored.expires_at) <= now:
         stored.revoked_at = now
         db.commit()
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Refresh token has expired.",
-        )
+        return _unauthorized_and_clear_refresh_cookie("Refresh token has expired.")
 
     user = db.get(User, stored.user_id)
     if user is None or not user.is_active:
         stored.revoked_at = now
         db.commit()
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="User account is unavailable.",
-        )
+        return _unauthorized_and_clear_refresh_cookie("User account is unavailable.")
 
     access_token, expires_in, new_raw_refresh, new_row = _issue_session_tokens(
         db,

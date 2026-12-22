@@ -230,10 +230,10 @@ export default function App() {
           <div className="min-h-[680px]">
 
             <Chat
+              key={resetSignal}
               sessionId={sessionId}
               onSessionUpdate={handleSessionUpdate}
               onDataUpdate={handleDataUpdate}
-              resetSignal={resetSignal}
             />
 
           </div>

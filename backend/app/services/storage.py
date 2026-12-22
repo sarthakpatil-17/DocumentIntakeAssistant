@@ -1,7 +1,8 @@
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 from pathlib import Path
 import re
-from typing import Optional
+from typing import BinaryIO, Optional
 from uuid import UUID, uuid4
 
 import boto3
@@ -94,6 +95,28 @@ class StorageService(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def put_object_stream(
+        self,
+        *,
+        workspace_id: UUID,
+        object_key: str,
+        stream: BinaryIO,
+        content_type: str,
+        metadata: Optional[dict[str, str]] = None,
+    ) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def iter_object_chunks(
+        self,
+        *,
+        workspace_id: UUID,
+        object_key: str,
+        chunk_size: int = 65536,
+    ) -> Iterator[bytes]:
+        raise NotImplementedError
+
+    @abstractmethod
     def get_object_metadata(self, *, workspace_id: UUID, object_key: str) -> dict[str, object]:
         raise NotImplementedError
 
@@ -141,10 +164,17 @@ class S3CompatibleStorageService(StorageService):
     def __init__(self, settings: Settings) -> None:
         self.bucket = settings.storage_bucket
         self.default_expiry = settings.storage_presign_expire_seconds
+        self._use_custom_endpoint = bool(settings.storage_endpoint_url)
         client_kwargs: dict[str, object] = {
             "service_name": "s3",
             "region_name": settings.storage_region,
-            "config": BotoConfig(signature_version="s3v4", s3={"addressing_style": "path"}),
+            "config": BotoConfig(
+                signature_version="s3v4",
+                s3={"addressing_style": "path"},
+                connect_timeout=settings.storage_connect_timeout_seconds,
+                read_timeout=settings.storage_read_timeout_seconds,
+                retries={"total_max_attempts": 2, "mode": "standard"},
+            ),
         }
         if settings.storage_endpoint_url:
             client_kwargs["endpoint_url"] = settings.storage_endpoint_url
@@ -177,24 +207,74 @@ class S3CompatibleStorageService(StorageService):
         safe_meta = {"workspace-id": str(workspace_id)}
         if metadata:
             safe_meta.update({str(k): str(v) for k, v in metadata.items()})
-        self.client.put_object(
-            Bucket=self.bucket,
-            Key=object_key,
-            Body=data,
-            ContentType=content_type,
-            Metadata=safe_meta,
-            ServerSideEncryption="AES256" if not self.client.meta.endpoint_url else None,
-        ) if not self.client.meta.endpoint_url else self.client.put_object(
-            Bucket=self.bucket,
-            Key=object_key,
-            Body=data,
-            ContentType=content_type,
-            Metadata=safe_meta,
-        )
+        kwargs: dict[str, object] = {
+            "Bucket": self.bucket,
+            "Key": object_key,
+            "Body": data,
+            "ContentType": content_type,
+            "Metadata": safe_meta,
+        }
+        if not self._use_custom_endpoint:
+            kwargs["ServerSideEncryption"] = "AES256"
+        self.client.put_object(**kwargs)
+
+    def put_object_stream(
+        self,
+        *,
+        workspace_id: UUID,
+        object_key: str,
+        stream: BinaryIO,
+        content_type: str,
+        metadata: Optional[dict[str, str]] = None,
+    ) -> None:
+        assert_key_in_workspace(workspace_id, object_key)
+        stream.seek(0)
+        safe_meta = {"workspace-id": str(workspace_id)}
+        if metadata:
+            safe_meta.update({str(k): str(v) for k, v in metadata.items()})
+        kwargs: dict[str, object] = {
+            "Bucket": self.bucket,
+            "Key": object_key,
+            "Body": stream,
+            "ContentType": content_type,
+            "Metadata": safe_meta,
+        }
+        if not self._use_custom_endpoint:
+            kwargs["ServerSideEncryption"] = "AES256"
+        self.client.put_object(**kwargs)
+
+    def iter_object_chunks(
+        self,
+        *,
+        workspace_id: UUID,
+        object_key: str,
+        chunk_size: int = 65536,
+    ) -> Iterator[bytes]:
+        assert_key_in_workspace(workspace_id, object_key)
+        try:
+            response = self.client.get_object(Bucket=self.bucket, Key=object_key)
+        except ClientError as exc:
+            error_code = str(exc.response.get("Error", {}).get("Code", ""))
+            if error_code in {"NoSuchKey", "404", "NotFound"}:
+                raise FileNotFoundError(object_key) from exc
+            raise
+        body = response["Body"]
+        try:
+            for chunk in body.iter_chunks(chunk_size=chunk_size):
+                if chunk:
+                    yield chunk
+        finally:
+            body.close()
 
     def get_object_metadata(self, *, workspace_id: UUID, object_key: str) -> dict[str, object]:
         assert_key_in_workspace(workspace_id, object_key)
-        response = self.client.head_object(Bucket=self.bucket, Key=object_key)
+        try:
+            response = self.client.head_object(Bucket=self.bucket, Key=object_key)
+        except ClientError as exc:
+            error_code = str(exc.response.get("Error", {}).get("Code", ""))
+            if error_code in {"NoSuchKey", "404", "NotFound"}:
+                raise FileNotFoundError(object_key) from exc
+            raise
         return {
             "content_type": response.get("ContentType"),
             "content_length": response.get("ContentLength"),
@@ -276,6 +356,39 @@ class InMemoryStorageService(StorageService):
         if metadata:
             safe_meta.update({str(k): str(v) for k, v in metadata.items()})
         self._objects[object_key] = (data, content_type, safe_meta)
+
+    def put_object_stream(
+        self,
+        *,
+        workspace_id: UUID,
+        object_key: str,
+        stream: BinaryIO,
+        content_type: str,
+        metadata: Optional[dict[str, str]] = None,
+    ) -> None:
+        assert_key_in_workspace(workspace_id, object_key)
+        stream.seek(0)
+        self.put_object(
+            workspace_id=workspace_id,
+            object_key=object_key,
+            data=stream.read(),
+            content_type=content_type,
+            metadata=metadata,
+        )
+
+    def iter_object_chunks(
+        self,
+        *,
+        workspace_id: UUID,
+        object_key: str,
+        chunk_size: int = 65536,
+    ) -> Iterator[bytes]:
+        assert_key_in_workspace(workspace_id, object_key)
+        if object_key not in self._objects:
+            raise FileNotFoundError(object_key)
+        data = self._objects[object_key][0]
+        for offset in range(0, len(data), chunk_size):
+            yield data[offset : offset + chunk_size]
 
     def get_object_metadata(self, *, workspace_id: UUID, object_key: str) -> dict[str, object]:
         assert_key_in_workspace(workspace_id, object_key)

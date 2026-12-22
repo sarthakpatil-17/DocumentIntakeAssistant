@@ -9,6 +9,24 @@ env/
 # Environment variables
 .env
 *.env
+.env.*
+!.env.example
+
+# Databases and backups
+*.db
+*.sqlite
+*.sqlite3
+*.dump
+*.bak
+
+# Certificates and private keys
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Logs
+*.log
 
 # Node
 node_modules/

@@ -8,6 +8,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -19,7 +20,11 @@ from sqlalchemy import (
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.core.database import Base, GUID, INETType, JSONType
+from app.core.database import Base, GUID, INETType, JSONType, VectorType
+
+
+# Matches verified gemini-embedding-001 output_dimensionality and Settings.embedding_dimension.
+EMBEDDING_VECTOR_DIM = 768
 
 
 def utc_now() -> datetime:
@@ -48,6 +53,34 @@ class UploadStatus(StrEnum):
     PENDING = "pending"
     UPLOADED = "uploaded"
     DELETED = "deleted"
+
+
+class ProcessingStatus(StrEnum):
+    UPLOADED = "uploaded"
+    QUEUED = "queued"
+    PROCESSING = "processing"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+class IndexingStatus(StrEnum):
+    NOT_INDEXED = "not_indexed"
+    QUEUED = "queued"
+    INDEXING = "indexing"
+    INDEXED = "indexed"
+    FAILED = "failed"
+    BLOCKED_LOCAL_ONLY = "blocked_local_only"
+
+
+class BlockType(StrEnum):
+    HEADING = "heading"
+    PARAGRAPH = "paragraph"
+    LIST_ITEM = "list_item"
+    TABLE = "table"
+    HEADER = "header"
+    FOOTER = "footer"
+    CAPTION = "caption"
+    OTHER = "other"
 
 
 # R1 contract profiles reserved as allowed document_type metadata values.
@@ -211,9 +244,35 @@ class DocumentVersion(Base):
             "upload_status IN ('pending', 'uploaded', 'deleted')",
             name="upload_status_valid",
         ),
+        CheckConstraint(
+            "processing_status IN ('uploaded', 'queued', 'processing', 'completed', 'failed')",
+            name="processing_status_valid",
+        ),
+        CheckConstraint("processing_attempts >= 0", name="processing_attempts_non_negative"),
+        CheckConstraint(
+            "indexing_status IN ('not_indexed', 'queued', 'indexing', 'indexed', 'failed', 'blocked_local_only')",
+            name="indexing_status_valid",
+        ),
+        CheckConstraint("chunk_count >= 0", name="chunk_count_non_negative"),
+        CheckConstraint(
+            "embedding_dim IS NULL OR embedding_dim > 0",
+            name="embedding_dim_positive",
+        ),
         CheckConstraint("byte_size >= 0", name="byte_size_non_negative"),
         CheckConstraint("version_number >= 1", name="version_number_positive"),
         Index("ix_document_versions_workspace_doc", "workspace_id", "document_id"),
+        Index(
+            "ix_document_versions_workspace_proc_status",
+            "workspace_id",
+            "processing_status",
+            "updated_at",
+        ),
+        Index(
+            "ix_document_versions_workspace_idx_status",
+            "workspace_id",
+            "indexing_status",
+            "updated_at",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(GUID(), primary_key=True, default=uuid4)
@@ -230,6 +289,60 @@ class DocumentVersion(Base):
     sha256_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     storage_key: Mapped[str] = mapped_column(String(512), nullable=False, unique=True)
     upload_status: Mapped[str] = mapped_column(String(24), nullable=False, default=UploadStatus.PENDING.value)
+    # Milestone 2 processing lifecycle & lease tracking
+    processing_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default=ProcessingStatus.UPLOADED.value, server_default="uploaded"
+    )
+    processing_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    processing_run_id: Mapped[Optional[UUID]] = mapped_column(GUID(), nullable=True)
+    processing_lease_owner: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    processing_lease_expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    celery_task_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    page_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    ocr_used: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    ocr_engine: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    parser_name: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    parser_version: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    parse_summary_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONType(), nullable=False, default=dict
+    )
+    parse_duration_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    processing_started_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    processing_completed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    error_code: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    error_detail_safe: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    # Milestone 3 indexing & embedding lifecycle tracking
+    indexing_status: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default=IndexingStatus.NOT_INDEXED.value,
+        server_default="not_indexed",
+    )
+    indexing_run_id: Mapped[Optional[UUID]] = mapped_column(GUID(), nullable=True)
+    indexing_lease_owner: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    indexing_lease_expires_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    chunk_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    embedding_model: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    embedding_dim: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    indexed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    indexing_error_code: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    indexing_error_detail_safe: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     created_by: Mapped[Optional[UUID]] = mapped_column(
         GUID(), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
@@ -239,6 +352,170 @@ class DocumentVersion(Base):
     )
 
     document: Mapped["Document"] = relationship(back_populates="versions")
+    pages: Mapped[list["DocumentPage"]] = relationship(
+        back_populates="document_version", cascade="all, delete-orphan"
+    )
+    blocks: Mapped[list["DocumentBlock"]] = relationship(
+        back_populates="document_version", cascade="all, delete-orphan"
+    )
+    chunks: Mapped[list["DocumentChunk"]] = relationship(
+        back_populates="document_version", cascade="all, delete-orphan"
+    )
+
+
+class DocumentPage(Base):
+    """Per-page extracted text and geometry metadata for a document version."""
+
+    __tablename__ = "document_pages"
+    __table_args__ = (
+        UniqueConstraint("document_version_id", "page_number", name="uq_document_pages_version_page"),
+        CheckConstraint("page_number >= 1", name="page_number_positive"),
+        CheckConstraint("char_count >= 0", name="char_count_non_negative"),
+        Index(
+            "ix_document_pages_workspace_version_page",
+            "workspace_id",
+            "document_version_id",
+            "page_number",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(GUID(), primary_key=True, default=uuid4)
+    workspace_id: Mapped[UUID] = mapped_column(
+        GUID(), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    document_version_id: Mapped[UUID] = mapped_column(
+        GUID(), ForeignKey("document_versions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    page_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    width_pt: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    height_pt: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    text_content: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    char_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    ocr_used: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    ocr_engine: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    ocr_confidence: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    has_images: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+    document_version: Mapped["DocumentVersion"] = relationship(back_populates="pages")
+    blocks: Mapped[list["DocumentBlock"]] = relationship(back_populates="page")
+
+
+class DocumentBlock(Base):
+    """Structured layout element (heading, paragraph, list item, table, etc.)."""
+
+    __tablename__ = "document_blocks"
+    __table_args__ = (
+        CheckConstraint(
+            "block_type IN ('heading', 'paragraph', 'list_item', 'table', 'header', 'footer', 'caption', 'other')",
+            name="block_type_valid",
+        ),
+        CheckConstraint("block_order >= 0", name="block_order_non_negative"),
+        CheckConstraint("page_number IS NULL OR page_number >= 1", name="page_number_positive"),
+        CheckConstraint(
+            "heading_level IS NULL OR (heading_level >= 1 AND heading_level <= 6)",
+            name="heading_level_valid",
+        ),
+        Index(
+            "ix_document_blocks_workspace_version_order",
+            "workspace_id",
+            "document_version_id",
+            "block_order",
+        ),
+        Index(
+            "ix_document_blocks_workspace_version_page",
+            "workspace_id",
+            "document_version_id",
+            "page_number",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(GUID(), primary_key=True, default=uuid4)
+    workspace_id: Mapped[UUID] = mapped_column(
+        GUID(), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    document_version_id: Mapped[UUID] = mapped_column(
+        GUID(), ForeignKey("document_versions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    page_id: Mapped[Optional[UUID]] = mapped_column(
+        GUID(), ForeignKey("document_pages.id", ondelete="CASCADE"), nullable=True
+    )
+    page_number: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    block_order: Mapped[int] = mapped_column(Integer, nullable=False)
+    block_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    heading_level: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    section_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    text: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    table_json: Mapped[Optional[dict[str, Any]]] = mapped_column(JSONType(), nullable=True)
+    char_start: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    char_end: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    bbox_json: Mapped[Optional[dict[str, float]]] = mapped_column(JSONType(), nullable=True)
+    docling_ref: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+    document_version: Mapped["DocumentVersion"] = relationship(back_populates="blocks")
+    page: Mapped[Optional["DocumentPage"]] = relationship(back_populates="blocks")
+
+
+class DocumentChunk(Base):
+    """Block-derived retrieval chunk with optional L2-normalized pgvector embedding."""
+
+    __tablename__ = "document_chunks"
+    __table_args__ = (
+        UniqueConstraint("document_version_id", "chunk_index", name="uq_document_chunks_version_index"),
+        CheckConstraint("chunk_index >= 0", name="chunk_index_non_negative"),
+        CheckConstraint("token_estimate >= 0", name="token_estimate_non_negative"),
+        CheckConstraint("page_start IS NULL OR page_start >= 1", name="page_start_positive"),
+        CheckConstraint("page_end IS NULL OR page_end >= 1", name="page_end_positive"),
+        CheckConstraint(
+            "page_start IS NULL OR page_end IS NULL OR page_end >= page_start",
+            name="page_range_valid",
+        ),
+        CheckConstraint(
+            "embedding_dim IS NULL OR embedding_dim > 0",
+            name="embedding_dim_positive",
+        ),
+        Index(
+            "ix_document_chunks_workspace_version_index",
+            "workspace_id",
+            "document_version_id",
+            "chunk_index",
+        ),
+        Index(
+            "ix_document_chunks_workspace_doc",
+            "workspace_id",
+            "document_id",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(GUID(), primary_key=True, default=uuid4)
+    workspace_id: Mapped[UUID] = mapped_column(
+        GUID(), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    document_id: Mapped[UUID] = mapped_column(
+        GUID(), ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    document_version_id: Mapped[UUID] = mapped_column(
+        GUID(), ForeignKey("document_versions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    token_estimate: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    page_start: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    page_end: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    section_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    source_block_ids_json: Mapped[list[str]] = mapped_column(JSONType(), nullable=False, default=list)
+    primary_bbox_json: Mapped[Optional[dict[str, float]]] = mapped_column(JSONType(), nullable=True)
+    char_start: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    char_end: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    embedding: Mapped[Optional[list[float]]] = mapped_column(
+        VectorType(EMBEDDING_VECTOR_DIM), nullable=True
+    )
+    embedding_model: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    embedding_dim: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+    document_version: Mapped["DocumentVersion"] = relationship(back_populates="chunks")
 
 
 class AuditLog(Base):

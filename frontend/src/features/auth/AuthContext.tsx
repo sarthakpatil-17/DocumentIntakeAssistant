@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
 
-import { authApi, setAccessToken } from "@/lib/api";
+import { authApi, setAccessToken, setAuthExpiredHandler } from "@/lib/api";
 import type { UserProfile, WorkspaceSummary } from "@/lib/types";
 
 const SELECTED_WS_KEY = "documind_selected_workspace_id";
@@ -59,6 +59,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const me = await authApi.me();
     applySession(me.user, me.workspaces);
   }, [applySession]);
+
+  useEffect(() => {
+    setAuthExpiredHandler(() => {
+      setAccessToken(null);
+      setUser(null);
+      setWorkspaces([]);
+      setSelectedWorkspaceId(null);
+      try {
+        localStorage.removeItem(SELECTED_WS_KEY);
+      } catch {
+        // Ignore
+      }
+    });
+    return () => {
+      setAuthExpiredHandler(null);
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;

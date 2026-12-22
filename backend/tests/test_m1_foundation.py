@@ -127,8 +127,8 @@ def test_alembic_upgrade_downgrade_upgrade_cycle(tmp_path: Path):
         "audit_logs",
     }
     assert expected.issubset(tables)
-    # Permanent vector/chunk migration must remain deferred until live embedding verification.
-    assert "document_chunks" not in tables
+    # Full head now includes M2 (pages/blocks) and M3 (document_chunks).
+    assert {"document_pages", "document_blocks", "document_chunks"}.issubset(tables)
 
     command.downgrade(cfg, "base")
     with engine.connect() as conn:
@@ -477,3 +477,62 @@ def test_celery_kombu_redis_transport_version_compatibility():
     # Exercise Kombu's runtime Redis version guard directly without opening a socket.
     client_cls = Channel._get_client(type("Stub", (), {"global_keyprefix": None})())
     assert client_cls is redis.Redis
+
+
+def test_s3_storage_missing_object_and_sse_behavior():
+    """Regression test: translate S3 NoSuchKey/404 to FileNotFoundError and set AES256 only on AWS S3."""
+    import io
+    from botocore.exceptions import ClientError
+    from app.services.storage import S3CompatibleStorageService
+
+    ws_id = uuid4()
+    key = build_workspace_object_key(ws_id, uuid4(), 1, "sample.pdf")
+    captured_puts: list[dict] = []
+
+    class _FakeS3Client:
+        def put_object(self, **kwargs):
+            captured_puts.append(kwargs)
+
+        def get_object(self, **kwargs):
+            raise ClientError({"Error": {"Code": "NoSuchKey", "Message": "Not found"}}, "GetObject")
+
+        def head_object(self, **kwargs):
+            raise ClientError({"Error": {"Code": "404", "Message": "Not found"}}, "HeadObject")
+
+    aws_settings = Settings(
+        _env_file=None,
+        storage_bucket="documind-test",
+        storage_endpoint_url=None,
+        storage_use_iam=False,
+        storage_access_key="dummy",
+        storage_secret_key="dummy",
+    )
+    svc_aws = S3CompatibleStorageService(aws_settings)
+    svc_aws.client = _FakeS3Client()
+
+    svc_aws.put_object(workspace_id=ws_id, object_key=key, data=b"%PDF", content_type="application/pdf")
+    svc_aws.put_object_stream(
+        workspace_id=ws_id, object_key=key, stream=io.BytesIO(b"%PDF"), content_type="application/pdf"
+    )
+    assert captured_puts[0]["ServerSideEncryption"] == "AES256"
+    assert captured_puts[1]["ServerSideEncryption"] == "AES256"
+
+    with pytest.raises(FileNotFoundError):
+        next(svc_aws.iter_object_chunks(workspace_id=ws_id, object_key=key))
+    with pytest.raises(FileNotFoundError):
+        svc_aws.get_object_metadata(workspace_id=ws_id, object_key=key)
+
+    custom_settings = Settings(
+        _env_file=None,
+        storage_bucket="documind-test",
+        storage_endpoint_url="http://seaweedfs:8333",
+        storage_use_iam=False,
+        storage_access_key="dummy",
+        storage_secret_key="dummy",
+    )
+    svc_local = S3CompatibleStorageService(custom_settings)
+    svc_local.client = _FakeS3Client()
+    svc_local.put_object_stream(
+        workspace_id=ws_id, object_key=key, stream=io.BytesIO(b"%PDF"), content_type="application/pdf"
+    )
+    assert "ServerSideEncryption" not in captured_puts[2]

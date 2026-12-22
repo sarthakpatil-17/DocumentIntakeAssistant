@@ -1,0 +1,7 @@
+# Worker-only parsing and OCR dependencies (installed when INSTALL_PARSER=true).
+# Verified compatible with backend/requirements.txt (pydantic==2.13.5, fastapi==0.141.1, Python 3.12).
+# NOTE: System packages tesseract-ocr, libgl1, libglib2.0-0, and poppler-utils are
+# installed in the worker Docker stage (M2.4) for Tesseract CLI fallback and PDF rendering.
+
+docling==2.159.1
+rapidocr-onnxruntime==1.4.4

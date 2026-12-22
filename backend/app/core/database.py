@@ -2,6 +2,7 @@ from collections.abc import Generator
 from functools import lru_cache
 from uuid import UUID
 
+from pgvector.sqlalchemy import Vector as PG_VECTOR
 from sqlalchemy import CHAR, JSON, MetaData, String, create_engine, event
 from sqlalchemy.dialects.postgresql import INET as PG_INET
 from sqlalchemy.dialects.postgresql import JSONB as PG_JSONB
@@ -75,6 +76,37 @@ class INETType(TypeDecorator[str]):
         return dialect.type_descriptor(String(45))
 
 
+class VectorType(TypeDecorator[list[float]]):
+    """pgvector VECTOR(dim) on PostgreSQL, JSON array on SQLite tests."""
+
+    impl = JSON
+    cache_ok = True
+
+    def __init__(self, dim: int, *args, **kwargs) -> None:
+        if dim <= 0:
+            raise ValueError("Vector dimension must be positive.")
+        super().__init__(*args, **kwargs)
+        self.dim = dim
+
+    def load_dialect_impl(self, dialect):
+        if dialect.name == "postgresql":
+            return dialect.type_descriptor(PG_VECTOR(self.dim))
+        return dialect.type_descriptor(JSON())
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return None
+        vec = [float(x) for x in value]
+        if len(vec) != self.dim:
+            raise ValueError(f"Expected vector of length {self.dim}, got {len(vec)}.")
+        return vec
+
+    def process_result_value(self, value, dialect):
+        if value is None:
+            return None
+        return [float(x) for x in value]
+
+
 def _attach_sqlite_pragmas(engine: Engine) -> None:
     if engine.dialect.name == "sqlite":
         @event.listens_for(engine, "connect")
@@ -95,6 +127,8 @@ def build_engine(database_url: str, *, echo: bool = False, pool_size: int = 5, m
     else:
         kwargs["pool_size"] = pool_size
         kwargs["max_overflow"] = max_overflow
+        kwargs["pool_recycle"] = 1800
+        kwargs["connect_args"] = {"connect_timeout": 5}
 
     engine = create_engine(database_url, **kwargs)
     _attach_sqlite_pragmas(engine)

@@ -18,6 +18,7 @@ def _reset_caches(monkeypatch):
     clear_settings_cache()
     clear_llm_provider_cache()
     monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    monkeypatch.delenv("LLM_MODEL", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     yield
     clear_settings_cache()
@@ -45,7 +46,7 @@ def test_create_llm_provider_gemini_requires_api_key():
 
 def test_default_llm_model_is_configurable_baseline():
     settings = Settings(_env_file=None)
-    assert settings.llm_model == "gemini-2.5-flash"
+    assert settings.llm_model == "gemini-3.5-flash-lite"
 
     override = Settings(_env_file=None, llm_model="gemini-2.5-pro")
     assert override.llm_model == "gemini-2.5-pro"

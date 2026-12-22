@@ -13,8 +13,54 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.security import decode_access_token
-from app.db.models import User, Workspace, WorkspaceMembership, WorkspaceRole
+from app.db.models import DataResidencyPolicy, User, Workspace, WorkspaceMembership, WorkspaceRole
+from app.services.document_indexing import IndexTaskDispatcher
+from app.services.document_processing import TaskDispatcher
+from app.services.embeddings import EmbeddingProvider, create_embedding_provider
+from app.services.llm_service import LLMProvider, create_llm_provider
 from app.services.storage import StorageService, create_storage_service
+
+
+def get_parse_task_dispatcher() -> TaskDispatcher:
+    """Resolve the Celery parse dispatcher lazily (easily overridden in tests)."""
+    from app.worker.celery_app import dispatch_parse_version_task
+
+    return dispatch_parse_version_task
+
+
+def get_index_task_dispatcher() -> IndexTaskDispatcher:
+    """Resolve the Celery index dispatcher lazily (easily overridden in tests)."""
+    from app.worker.celery_app import dispatch_index_version_task
+
+    return dispatch_index_version_task
+
+
+@lru_cache(maxsize=4)
+def _cached_embedding_provider(
+    provider: str,
+    model: str,
+    dimension: int,
+    api_key: str,
+    timeout_ms: int,
+) -> EmbeddingProvider:
+    settings = get_settings()
+    return create_embedding_provider(settings)
+
+
+def get_embedding_provider() -> EmbeddingProvider:
+    """Resolve the configured embedding provider (cached to reuse HTTP clients)."""
+    settings = get_settings()
+    return _cached_embedding_provider(
+        settings.embedding_provider,
+        settings.embedding_model,
+        settings.embedding_dimension,
+        settings.gemini_api_key or "",
+        int(settings.gemini_timeout_seconds * 1000),
+    )
+
+
+def clear_embedding_provider_cache() -> None:
+    _cached_embedding_provider.cache_clear()
 
 
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -39,6 +85,13 @@ def get_request_id(request: Request) -> Optional[str]:
 
 
 def get_client_ip(request: Request) -> Optional[str]:
+    settings = get_settings()
+    if settings.trust_proxy_headers:
+        forwarded_for = request.headers.get("x-forwarded-for")
+        if forwarded_for:
+            first_hop = forwarded_for.split(",", 1)[0].strip()
+            if first_hop:
+                return first_hop[:45]
     return request.client.host if request.client else None
 
 
@@ -122,3 +175,54 @@ def require_workspace_roles(*allowed_roles: WorkspaceRole) -> Callable[..., Work
         return ctx
 
     return _dependency
+
+
+@lru_cache(maxsize=4)
+def _cached_v1_llm_provider(
+    provider: str,
+    model: str,
+    api_key: str,
+    timeout_ms: int,
+) -> LLMProvider:
+    return create_llm_provider(get_settings())
+
+
+def clear_v1_llm_provider_cache() -> None:
+    _cached_v1_llm_provider.cache_clear()
+
+
+def get_llm_provider(
+    ctx: WorkspaceContext = Depends(get_workspace_context),
+) -> LLMProvider:
+    """
+    Resolve the configured LLM provider (easily overridden in tests).
+    Blocks cloud Gemini instantiation for local-only workspaces before any API key
+    or client initialization, and never silently falls back between providers.
+    """
+    settings = get_settings()
+    if (
+        ctx.workspace.data_residency_policy == DataResidencyPolicy.LOCAL_ONLY.value
+        and settings.llm_provider.lower() == "gemini"
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "LLM_BLOCKED_LOCAL_ONLY",
+                "message": "Cloud LLM processing is disabled for local-only workspaces.",
+            },
+        )
+    try:
+        return _cached_v1_llm_provider(
+            settings.llm_provider.lower(),
+            settings.llm_model,
+            settings.gemini_api_key or "",
+            int(settings.gemini_timeout_seconds * 1000),
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": "LLM_NOT_CONFIGURED",
+                "message": "The configured LLM provider is not properly configured.",
+            },
+        ) from exc

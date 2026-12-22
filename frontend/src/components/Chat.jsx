@@ -7,7 +7,6 @@ export default function Chat({
   sessionId,
   onSessionUpdate,
   onDataUpdate,
-  resetSignal,
 }) {
   const [messages, setMessages] = useState([]);
 
@@ -20,18 +19,6 @@ export default function Chat({
   const messagesEndRef = useRef(null);
 
   const inputRef = useRef(null);
-
-
-  // ---------------------------------------------------------
-  // Reset conversation
-  // ---------------------------------------------------------
-
-  useEffect(() => {
-    setMessages([]);
-    setInput("");
-    setLoading(false);
-    setError("");
-  }, [resetSignal]);
 
 
   // ---------------------------------------------------------

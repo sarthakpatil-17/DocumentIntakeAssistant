@@ -27,6 +27,8 @@ ALLOWED_LOG_FIELDS: frozenset[str] = frozenset(
         "method",
         "path",
         "event",
+        "ocr_engine",
+        "error_code",
     }
 )
 
