@@ -110,19 +110,146 @@ cd backend
 .venv/bin/alembic current
 ```
 
-### Operational Health & Production Deployment Prerequisites (Milestone 7)
+### Operational Health & Production Deployment Prerequisites (Milestone 8.1–8.2)
 
-- **Health Endpoints:**
-  - Backend liveness: `GET /health/live` (returns `200` while process is up)
-  - Backend readiness: `GET /health/ready` (checks PostgreSQL, Redis, and object storage; returns `200` when ready or `503` when degraded/unconfigured)
-  - Frontend liveness: `GET /healthz` (served by Nginx)
-  - Worker liveness: `celery -A app.worker.celery_app:celery_app inspect ping --timeout=5`
-- **Production Configuration Safeguards (`APP_ENV=production`):**
-  - Startup fails fast if `DEBUG=true`, `JWT_SECRET_KEY` is missing or `< 32` characters, `DATABASE_URL` or `REDIS_URL` is empty, `REFRESH_COOKIE_SECURE=false`, or `CORS_ALLOWED_ORIGINS` contains `*`.
-  - Auth endpoints (`/api/v1/auth/login`, `/register`, `/refresh`) enforce Redis-backed fixed-window rate limiting (`AUTH_RATE_LIMIT_ENABLED=true`, configurable thresholds, `429` + `Retry-After`) and only trust `X-Forwarded-For` when `TRUST_PROXY_HEADERS=true`.
-  - Configure TLS termination (reverse proxy / load balancer), non-localhost `CORS_ALLOWED_ORIGINS`, `ALLOW_PUBLIC_REGISTRATION=false` (if invite-only), AWS S3 with IAM role (`STORAGE_USE_IAM=true`), managed PostgreSQL/Redis backups, and centralized log aggregation before public deployment.
-  - Never expose SeaweedFS master/filer ports (`9333`, `8888`) or S3 port (`8333`) publicly in production.
-  - Never run `docker compose down -v` in environments with persistent data.
+> **Status note:** M8.2 implements production hardening in the repository (`.dockerignore`, standalone `docker-compose.prod.yml`, strict startup checks, trusted-proxy IP validation, disabled prod OpenAPI docs, Celery JSON logging & prod validation). The application is **not** yet publicly deployed or staging-verified under `APP_ENV=production`.
+
+#### Development vs. Production Setup
+
+| Aspect | Local Development (`docker-compose.yml`) | Production (`docker-compose.prod.yml`) |
+| --- | --- | --- |
+| Compose file | `docker compose up --build` | `docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build` |
+| `APP_ENV` / `DEBUG` | `development` / `false` | Forced `production` / `false` |
+| `REFRESH_COOKIE_SECURE` | `false` (HTTP localhost) | Forced `true` (HTTPS only) |
+| `ALLOW_PUBLIC_REGISTRATION` | `true` | Defaults `false` (opt in explicitly) |
+| OpenAPI (`/docs`, `/redoc`, `/openapi.json`) | Enabled | Disabled |
+| Database / Redis / S3 | Bundled containers on host ports for dev convenience | Managed PostgreSQL/Redis/AWS S3 recommended; optional `--profile local-infra` stays strictly on private `internal: true` network with zero public ports |
+| Entry points | `0.0.0.0:8000` (API), `0.0.0.0:5173` (UI) | Loopback only (`127.0.0.1:8000`, `127.0.0.1:8080`) behind external TLS reverse proxy |
+| Build hygiene | Root, `backend/`, `frontend/` `.dockerignore` exclude `.env`, VCS, venvs, tests, caches, `dist/` | Same `.dockerignore` files; JSON log rotation (`20m` × `5`) & container resource limits |
+
+#### Recommended Production Architecture
+
+```text
+Internet (HTTPS / TLS 1.2+)
+          |
+          v
+  Reverse Proxy / Load Balancer (TLS termination, HSTS, security headers, rate limiting)
+      |                                   |
+      | / (SPA)                           | /api/* & /health/*
+      v                                   v
+  Frontend (Nginx, static dist)     Backend (FastAPI, non-root, no /docs)
+                                      |         |          |
+                          [Private VPC / Internal Network Only]
+                                      |         |          |
+                              +-------+         |          +-------+
+                              v                 v                  v
+                     PostgreSQL 16           Redis 7        Private S3 Storage
+                     (+ pgvector)     (auth/TLS, broker     (AWS S3 + IAM role
+                     managed + PITR    + result backend      or private S3 API)
+                                       + rate limits)
+                                                ^
+                                                |
+                                      Celery Worker (Docling + OCR,
+                                      non-root, JSON logs, model cache,
+                                      no inbound public ports)
+                                                |
+                                      (outbound HTTPS only for Gemini
+                                       when workspace policy allows)
+```
+
+> **Networking rule:** PostgreSQL (`5432`), Redis (`6379`), and object storage (`8333`/`8888`/`9333` for SeaweedFS) must **never** be bound to public interfaces (`0.0.0.0`) or exposed outside the private network. Single-host Docker Compose alone does **not** provide multi-AZ high availability, automated backups, or TLS termination.
+
+#### Required Production Environment Variables
+
+Never commit real values or `.env` files. Supply secrets via a secrets manager (AWS Secrets Manager / SSM Parameter Store / Vault) or a protected `.env.prod` outside Git:
+
+| Category | Variable | Production Requirement |
+| --- | --- | --- |
+| App | `APP_ENV` | `production` (enables fail-fast validation on FastAPI **and** Celery startup) |
+| App | `DEBUG` | `false` |
+| App | `LOG_LEVEL` | `INFO` (allowlisted structured JSON logger on both backend & worker) |
+| Auth | `JWT_SECRET_KEY` | Random secret, `>= 32` chars (`python3 -c "import secrets; print(secrets.token_urlsafe(48))"`) |
+| Auth | `REFRESH_COOKIE_SECURE` | `true` (requires HTTPS) |
+| Auth | `REFRESH_COOKIE_SAMESITE` | `lax` (same-site proxy) or `strict`; `none` only with `REFRESH_COOKIE_SECURE=true` |
+| Auth | `ALLOW_PUBLIC_REGISTRATION` | `false` unless public self-signup is explicitly required |
+| Auth | `AUTH_RATE_LIMIT_ENABLED` | `true` (Redis-backed fixed-window limits on `/login`, `/register`, `/refresh`) |
+| Auth | `AUTH_LOGIN_RATE_LIMIT`, `AUTH_REGISTER_RATE_LIMIT`, `AUTH_REFRESH_RATE_LIMIT` | Defaults `20`, `10`, `60` req/min per IP |
+| Proxy | `TRUST_PROXY_HEADERS` | `true` **only** behind a trusted reverse proxy |
+| Proxy | `TRUSTED_PROXY_IPS` | Comma-separated IPs/CIDRs allowed to supply `X-Forwarded-For` (**required** when `TRUST_PROXY_HEADERS=true` in production) |
+| CORS | `CORS_ALLOWED_ORIGINS` | Explicit non-empty `https://` origin list (never `*`, never `http://`, never `localhost`) |
+| DB | `DATABASE_URL` | `postgresql+psycopg://<app_user>:<pw>@<private-host>:5432/<db>?sslmode=require` (least-privilege runtime role) |
+| DB | `DATABASE_URL_MIGRATE` | Owner/migration role URL used exclusively by the `migrate` one-shot service |
+| DB | `DB_POOL_SIZE`, `DB_MAX_OVERFLOW` | Defaults `5` / `10`; size across API + worker replicas to fit DB connection limits |
+| Redis | `REDIS_URL`, `CELERY_BROKER_URL`, `CELERY_RESULT_BACKEND` | Private Redis with auth/TLS (e.g., `rediss://:<pw>@<private-host>:6379/0`, `/1` for results) |
+| Storage | `STORAGE_BUCKET` | Private bucket (Block Public Access enabled, SSE-S3/KMS encryption) |
+| Storage | `STORAGE_USE_IAM` | `true` on AWS (ECS/EKS/EC2 IAM role); when `false`, `STORAGE_ACCESS_KEY` & `STORAGE_SECRET_KEY` are required |
+| Storage | `STORAGE_ENDPOINT_URL` | Leave empty for AWS S3; set private endpoint only for S3-compatible storage |
+| Storage | `STORAGE_REGION`, `STORAGE_CONNECT_TIMEOUT_SECONDS`, `STORAGE_READ_TIMEOUT_SECONDS` | Region (e.g., `us-east-1`), timeouts (defaults `5` / `30`) |
+| AI | `LLM_PROVIDER` / `EMBEDDING_PROVIDER` | `gemini` (cloud) or `mock` (offline only); `GEMINI_API_KEY` required when `gemini` |
+| AI | `LLM_MODEL` / `EMBEDDING_MODEL` | `gemini-3.5-flash-lite` / `gemini-embedding-001` (`EMBEDDING_DIMENSION=768`) |
+| AI | `GEMINI_TIMEOUT_SECONDS` | Bounded timeout (default `60`) |
+| Frontend | `VITE_API_BASE_URL` | Public `https://` API origin baked at build time (or same-origin `/api` behind reverse proxy) |
+
+#### Storage, Database & Redis Requirements
+
+- **Managed PostgreSQL 16 + `pgvector`:**
+  - Enable `vector` extension (`CREATE EXTENSION IF NOT EXISTS vector;`).
+  - Separate owner/migration role (`DATABASE_URL_MIGRATE`) from least-privilege runtime role (`documind_app`, append-only `INSERT`/`SELECT` on `audit_logs`).
+  - Enforce TLS (`sslmode=require`) and private subnet placement.
+- **Private S3-Compatible Object Storage:**
+  - Prefer AWS S3 with **Block Public Access**, versioning, default encryption (SSE-S3 or SSE-KMS), lifecycle rules for multipart cleanup, and IAM role access (`STORAGE_USE_IAM=true`).
+  - Never expose presigned URLs or raw SeaweedFS ports (`8333`, `8888`, `9333`) publicly; downloads remain proxied through the authenticated API.
+- **Redis 7:**
+  - Enable password/ACL authentication, TLS in transit, private networking only, and persistence (`appendonly yes` or managed Multi-AZ replication) if broker durability is needed.
+- **Backups & Restoration:**
+  - Enable automated daily PostgreSQL snapshots + point-in-time recovery (PITR); test restores periodically into an isolated database.
+  - Manual logical backup: `pg_dump -Fc -h <host> -U <owner> -d <db> -f documind-$(date +%Y%m%d).dump`
+  - Restore: `pg_restore -h <host> -U <owner> -d <db> --clean --if-exists documind-YYYYMMDD.dump`
+  - Enable S3 bucket versioning and replication policy for uploaded document artifacts.
+
+#### Production Compose, Migrations, Health Checks & Rollback
+
+```bash
+# 1. Validate standalone production Compose config (managed DB/Redis/S3)
+docker compose -f docker-compose.prod.yml --env-file .env.prod config --quiet
+
+# 2. Run Alembic database migrations using owner role credentials
+docker compose -f docker-compose.prod.yml --env-file .env.prod run --rm migrate
+docker compose -f docker-compose.prod.yml --env-file .env.prod exec backend alembic current
+
+# 3. Build and start production services (bound to 127.0.0.1 behind TLS reverse proxy)
+docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build
+
+# Optional: include self-hosted private-network DB/Redis/SeaweedFS (no public ports)
+docker compose -f docker-compose.prod.yml --env-file .env.prod --profile local-infra up -d --build
+
+# Rebuild/restart only the Celery worker without touching stateful services or volumes
+docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --no-deps --build worker
+
+# 4. Verify health endpoints (local dev uses port 5173 for frontend; prod defaults to 8080)
+curl -fsS http://127.0.0.1:8000/health/live
+curl -fsS http://127.0.0.1:8000/health/ready
+curl -fsS http://127.0.0.1:8080/healthz
+docker compose -f docker-compose.prod.yml --env-file .env.prod exec worker \
+  celery -A app.worker.celery_app:celery_app inspect ping --timeout=5
+
+# 5. Rollback (application images) — never delete volumes
+git checkout <previous-known-good-tag-or-sha>
+docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build backend worker frontend
+
+# Rollback database migration (ONLY when safe and after taking a verified backup)
+docker compose -f docker-compose.prod.yml --env-file .env.prod run --rm migrate alembic downgrade -1
+```
+
+> **Safety rule:** Never run `docker compose down -v` in any environment with persistent data.
+
+#### Remaining External Infrastructure & Staging Prerequisites
+
+1. Provision managed PostgreSQL 16 + `pgvector` (Multi-AZ, PITR, TLS, separate owner vs. runtime role), managed Redis 7 (auth/TLS), and private encrypted/versioned AWS S3 bucket + IAM role.
+2. Deploy TLS termination / reverse proxy (HTTPS, HSTS, CSP, `client_max_body_size >= 26m` for 25 MB uploads, and `--proxy-headers` / exact `TRUSTED_PROXY_IPS`).
+3. Configure centralized log aggregation, uptime/latency/error alerting, and scheduled DB restore drills.
+4. Separate Celery queues/concurrency for heavy parsing vs. lightweight indexing tasks before high-volume traffic.
+5. Run a full end-to-end staging smoke test under `APP_ENV=production` (auth/cookies, upload → parse → index → search → Q&A → contract analysis → comparison, `/docs` returning `404`, CORS enforcement) before public cutover.
 
 ### Document Ingestion, Parsing & OCR (Milestone 2)
 

@@ -1,8 +1,9 @@
 from functools import lru_cache
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
+from urllib.parse import urlparse
 
 from pydantic import Field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -21,7 +22,7 @@ class Settings(BaseSettings):
     debug: bool = False
     log_level: str = "INFO"
 
-    cors_allowed_origins: list[str] = Field(
+    cors_allowed_origins: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: [
             "http://localhost:5173",
             "http://127.0.0.1:5173",
@@ -55,6 +56,7 @@ class Settings(BaseSettings):
     auth_register_rate_limit: int = Field(default=10, ge=1)
     auth_refresh_rate_limit: int = Field(default=60, ge=1)
     trust_proxy_headers: bool = False
+    trusted_proxy_ips: Annotated[list[str], NoDecode] = Field(default_factory=list)
 
     # Object Storage (SeaweedFS S3 gateway locally / AWS S3 in cloud)
     storage_endpoint_url: Optional[str] = None
@@ -104,9 +106,9 @@ class Settings(BaseSettings):
     def effective_celery_result_backend(self) -> str:
         return self.celery_result_backend or self.redis_url
 
-    @field_validator("cors_allowed_origins", mode="before")
+    @field_validator("cors_allowed_origins", "trusted_proxy_ips", mode="before")
     @classmethod
-    def parse_cors_origins(cls, value: object) -> list[str]:
+    def parse_string_list(cls, value: object) -> list[str]:
         if isinstance(value, str):
             stripped = value.strip()
             if not stripped:
@@ -116,12 +118,12 @@ class Settings(BaseSettings):
 
                 parsed = json.loads(stripped)
                 if not isinstance(parsed, list):
-                    raise ValueError("CORS_ALLOWED_ORIGINS JSON must be a list.")
+                    raise ValueError("List setting JSON must be a list.")
                 return [str(item).strip() for item in parsed if str(item).strip()]
-            return [origin.strip() for origin in stripped.split(",") if origin.strip()]
+            return [item.strip() for item in stripped.split(",") if item.strip()]
         if isinstance(value, list):
             return [str(item).strip() for item in value if str(item).strip()]
-        raise ValueError("Invalid CORS_ALLOWED_ORIGINS format.")
+        raise ValueError("Invalid list setting format.")
 
     def validate_production_config(self) -> None:
         """Fail fast on unsafe development defaults when APP_ENV=production."""
@@ -141,10 +143,31 @@ class Settings(BaseSettings):
             issues.append("REFRESH_COOKIE_SECURE must be true in production.")
         if self.refresh_cookie_samesite == "none" and not self.refresh_cookie_secure:
             issues.append("REFRESH_COOKIE_SAMESITE=none requires REFRESH_COOKIE_SECURE=true.")
-        if "*" in self.cors_allowed_origins:
+        if not self.cors_allowed_origins:
+            issues.append("CORS_ALLOWED_ORIGINS must list explicit HTTPS origins in production.")
+        elif "*" in self.cors_allowed_origins:
             issues.append("CORS_ALLOWED_ORIGINS cannot contain '*' when credentials are allowed.")
+        else:
+            local_hosts = {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
+            for origin in self.cors_allowed_origins:
+                parsed = urlparse(origin)
+                hostname = (parsed.hostname or "").lower()
+                if parsed.scheme != "https" or not hostname:
+                    issues.append("CORS_ALLOWED_ORIGINS must use explicit HTTPS origins in production.")
+                    break
+                if hostname in local_hosts:
+                    issues.append("CORS_ALLOWED_ORIGINS cannot include localhost origins in production.")
+                    break
+        if self.trust_proxy_headers and not self.trusted_proxy_ips:
+            issues.append(
+                "TRUSTED_PROXY_IPS must be configured when TRUST_PROXY_HEADERS=true in production."
+            )
         if not self.storage_bucket:
             issues.append("STORAGE_BUCKET must be configured in production.")
+        elif not self.storage_use_iam and (not self.storage_access_key or not self.storage_secret_key):
+            issues.append(
+                "STORAGE_ACCESS_KEY and STORAGE_SECRET_KEY must be configured when STORAGE_USE_IAM=false."
+            )
         if self.llm_provider == "gemini" and not self.gemini_api_key:
             issues.append("GEMINI_API_KEY must be configured when LLM_PROVIDER=gemini.")
         if self.embedding_provider == "gemini" and not self.gemini_api_key:

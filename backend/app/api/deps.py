@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
+import ipaddress
 from typing import Optional
 from uuid import UUID
 
@@ -84,15 +85,39 @@ def get_request_id(request: Request) -> Optional[str]:
     return getattr(request.state, "request_id", None)
 
 
+def _is_trusted_proxy_peer(peer_ip: Optional[str], trusted_entries: list[str]) -> bool:
+    if not peer_ip or not trusted_entries:
+        return False
+    try:
+        peer = ipaddress.ip_address(peer_ip.strip())
+    except ValueError:
+        return False
+    for entry in trusted_entries:
+        try:
+            if "/" in entry:
+                if peer in ipaddress.ip_network(entry, strict=False):
+                    return True
+            elif peer == ipaddress.ip_address(entry):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def get_client_ip(request: Request) -> Optional[str]:
     settings = get_settings()
-    if settings.trust_proxy_headers:
+    peer_ip = request.client.host if request.client else None
+    if settings.trust_proxy_headers and _is_trusted_proxy_peer(peer_ip, settings.trusted_proxy_ips):
         forwarded_for = request.headers.get("x-forwarded-for")
         if forwarded_for:
+            # Use the right-most untrusted hop? Standard single-proxy deployments prepend/append;
+            # take first syntactically valid IP only from an explicitly trusted proxy peer.
             first_hop = forwarded_for.split(",", 1)[0].strip()
-            if first_hop:
-                return first_hop[:45]
-    return request.client.host if request.client else None
+            try:
+                return str(ipaddress.ip_address(first_hop))[:45]
+            except ValueError:
+                return peer_ip
+    return peer_ip
 
 
 def get_current_user(

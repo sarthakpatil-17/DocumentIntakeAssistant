@@ -1,0 +1,48 @@
+# Version control
+.git
+.gitignore
+
+# Environment files & secrets
+.env
+*.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node / Frontend
+node_modules/
+frontend/node_modules/
+frontend/dist/
+dist/
+*.log
+
+# Databases, backups, certs, keys
+*.db
+*.sqlite
+*.sqlite3
+*.dump
+*.bak
+*.pem
+*.key
+*.p12
+*.pfx
+
+# IDE / OS / Docs
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+README.md
+docs/

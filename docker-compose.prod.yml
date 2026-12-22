@@ -1,0 +1,343 @@
+# DocuMind AI — Standalone Production Docker Compose Configuration
+#
+# Usage (managed PostgreSQL, Redis, and AWS S3 — recommended):
+#   docker compose -f docker-compose.prod.yml --env-file .env.prod config --quiet
+#   docker compose -f docker-compose.prod.yml --env-file .env.prod run --rm migrate
+#   docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build
+#
+# Optional self-hosted private-network infrastructure (zero public DB/Redis/S3 ports):
+#   docker compose -f docker-compose.prod.yml --env-file .env.prod --profile local-infra up -d --build
+#
+# NOTE:
+# - This file is standalone (do NOT merge with docker-compose.yml) so dev ports
+#   and hardcoded local endpoints can never leak into production.
+# - Local single-host Compose does NOT provide multi-AZ high availability,
+#   managed backups, or automated TLS termination. Place an external TLS reverse
+#   proxy / load balancer (HTTPS, HSTS, CSP) in front of the loopback entry points.
+# - Never run `docker compose down -v` in environments with persistent data.
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+services:
+  # Optional self-hosted PostgreSQL 16 + pgvector (private internal network only)
+  postgres:
+    profiles: ["local-infra"]
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-documind}
+      POSTGRES_USER: ${POSTGRES_USER:-documind_owner}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      APP_DB_USER: ${APP_DB_USER:-documind_app}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:-}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/postgres/init/01-init.sh:/docker-entrypoint-initdb.d/01-init.sh:ro
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "${POSTGRES_CPU_LIMIT:-2.0}"
+          memory: "${POSTGRES_MEMORY_LIMIT:-2g}"
+
+  # Optional self-hosted Redis 7 (private internal network only, password required)
+  redis:
+    profiles: ["local-infra"]
+    image: redis:7-alpine
+    restart: unless-stopped
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        : "$${REDISCLI_AUTH:?Set REDIS_PASSWORD when using local-infra profile}"
+        exec redis-server --appendonly yes --requirepass "$${REDISCLI_AUTH}"
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:-}
+    volumes:
+      - redis_data:/data
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "${REDIS_CPU_LIMIT:-1.0}"
+          memory: "${REDIS_MEMORY_LIMIT:-512m}"
+
+  # Optional self-hosted SeaweedFS S3 gateway (private internal network only)
+  seaweedfs:
+    profiles: ["local-infra"]
+    image: ${SEAWEEDFS_IMAGE:-chrislusf/seaweedfs:4.58}
+    restart: unless-stopped
+    environment:
+      S3_ACCESS_KEY: ${STORAGE_ACCESS_KEY:-}
+      S3_SECRET_KEY: ${STORAGE_SECRET_KEY:-}
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        : "$${S3_ACCESS_KEY:?Set STORAGE_ACCESS_KEY when using local-infra profile}"
+        : "$${S3_SECRET_KEY:?Set STORAGE_SECRET_KEY when using local-infra profile}"
+        umask 077
+        cat > /tmp/s3.json <<EOF
+        {
+          "identities": [
+            {
+              "name": "documind",
+              "credentials": [
+                {
+                  "accessKey": "$${S3_ACCESS_KEY}",
+                  "secretKey": "$${S3_SECRET_KEY}"
+                }
+              ],
+              "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+            }
+          ]
+        }
+        EOF
+        exec weed server \
+          -s3 \
+          -s3.port=8333 \
+          -s3.config=/tmp/s3.json \
+          -dir=/data \
+          -ip=seaweedfs \
+          -ip.bind=0.0.0.0 \
+          -master.volumeSizeLimitMB=256
+    volumes:
+      - seaweedfs_data:/data
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:9333/cluster/status"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "${SEAWEEDFS_CPU_LIMIT:-1.0}"
+          memory: "${SEAWEEDFS_MEMORY_LIMIT:-1g}"
+
+  # One-shot Alembic migration runner (uses owner/migration DATABASE_URL_MIGRATE)
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      DATABASE_URL: ${DATABASE_URL_MIGRATE:?Set DATABASE_URL_MIGRATE (migration owner role)}
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    networks:
+      - internal
+      - egress
+    logging: *default-logging
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL (least-privilege runtime role)}
+      DB_ECHO: "false"
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
+      REDIS_URL: ${REDIS_URL:?Set REDIS_URL (with auth/TLS in production)}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY (>= 32 chars)}
+      JWT_ALGORITHM: ${JWT_ALGORITHM:-HS256}
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-15}
+      REFRESH_TOKEN_EXPIRE_DAYS: ${REFRESH_TOKEN_EXPIRE_DAYS:-7}
+      REFRESH_COOKIE_SECURE: "true"
+      REFRESH_COOKIE_SAMESITE: ${REFRESH_COOKIE_SAMESITE:-lax}
+      ALLOW_PUBLIC_REGISTRATION: ${ALLOW_PUBLIC_REGISTRATION:-false}
+      AUTH_RATE_LIMIT_ENABLED: ${AUTH_RATE_LIMIT_ENABLED:-true}
+      AUTH_LOGIN_RATE_LIMIT: ${AUTH_LOGIN_RATE_LIMIT:-20}
+      AUTH_REGISTER_RATE_LIMIT: ${AUTH_REGISTER_RATE_LIMIT:-10}
+      AUTH_REFRESH_RATE_LIMIT: ${AUTH_REFRESH_RATE_LIMIT:-60}
+      TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:?Set explicit HTTPS CORS_ALLOWED_ORIGINS}
+      STORAGE_ENDPOINT_URL: ${STORAGE_ENDPOINT_URL:-}
+      STORAGE_BUCKET: ${STORAGE_BUCKET:?Set STORAGE_BUCKET}
+      STORAGE_REGION: ${STORAGE_REGION:-us-east-1}
+      STORAGE_ACCESS_KEY: ${STORAGE_ACCESS_KEY:-}
+      STORAGE_SECRET_KEY: ${STORAGE_SECRET_KEY:-}
+      STORAGE_USE_IAM: ${STORAGE_USE_IAM:-true}
+      STORAGE_PRESIGN_EXPIRE_SECONDS: ${STORAGE_PRESIGN_EXPIRE_SECONDS:-300}
+      STORAGE_MAX_UPLOAD_BYTES: ${STORAGE_MAX_UPLOAD_BYTES:-26214400}
+      STORAGE_CONNECT_TIMEOUT_SECONDS: ${STORAGE_CONNECT_TIMEOUT_SECONDS:-5}
+      STORAGE_READ_TIMEOUT_SECONDS: ${STORAGE_READ_TIMEOUT_SECONDS:-30}
+      MAX_PAGE_COUNT: ${MAX_PAGE_COUNT:-200}
+      STALE_PROCESSING_MINUTES: ${STALE_PROCESSING_MINUTES:-10}
+      AUTO_INDEX_AFTER_PARSE: ${AUTO_INDEX_AFTER_PARSE:-false}
+      LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
+      LLM_MODEL: ${LLM_MODEL:-gemini-3.5-flash-lite}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_TIMEOUT_SECONDS: ${GEMINI_TIMEOUT_SECONDS:-60}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-gemini}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-gemini-embedding-001}
+      EMBEDDING_DIMENSION: ${EMBEDDING_DIMENSION:-768}
+      EMBEDDING_DOC_TASK_TYPE: ${EMBEDDING_DOC_TASK_TYPE:-RETRIEVAL_DOCUMENT}
+      EMBEDDING_QUERY_TASK_TYPE: ${EMBEDDING_QUERY_TASK_TYPE:-RETRIEVAL_QUERY}
+    # Bind strictly to loopback so only a host TLS reverse proxy / LB can reach the API.
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
+    networks:
+      - internal
+      - egress
+      - edge
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready')\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "${BACKEND_CPU_LIMIT:-1.5}"
+          memory: "${BACKEND_MEMORY_LIMIT:-1g}"
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        INSTALL_PARSER: "true"
+    restart: unless-stopped
+    command:
+      - celery
+      - -A
+      - app.worker.celery_app:celery_app
+      - worker
+      - --loglevel=${LOG_LEVEL:-info}
+      - --concurrency=${CELERY_CONCURRENCY:-1}
+    volumes:
+      - docling_models_cache:/var/cache/docling
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL (least-privilege runtime role)}
+      DB_ECHO: "false"
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
+      REDIS_URL: ${REDIS_URL:?Set REDIS_URL (with auth/TLS in production)}
+      CELERY_BROKER_URL: ${CELERY_BROKER_URL:-}
+      CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY (>= 32 chars)}
+      REFRESH_COOKIE_SECURE: "true"
+      ALLOW_PUBLIC_REGISTRATION: ${ALLOW_PUBLIC_REGISTRATION:-false}
+      TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:?Set explicit HTTPS CORS_ALLOWED_ORIGINS}
+      STORAGE_ENDPOINT_URL: ${STORAGE_ENDPOINT_URL:-}
+      STORAGE_BUCKET: ${STORAGE_BUCKET:?Set STORAGE_BUCKET}
+      STORAGE_REGION: ${STORAGE_REGION:-us-east-1}
+      STORAGE_ACCESS_KEY: ${STORAGE_ACCESS_KEY:-}
+      STORAGE_SECRET_KEY: ${STORAGE_SECRET_KEY:-}
+      STORAGE_USE_IAM: ${STORAGE_USE_IAM:-true}
+      STORAGE_CONNECT_TIMEOUT_SECONDS: ${STORAGE_CONNECT_TIMEOUT_SECONDS:-5}
+      STORAGE_READ_TIMEOUT_SECONDS: ${STORAGE_READ_TIMEOUT_SECONDS:-30}
+      MAX_PAGE_COUNT: ${MAX_PAGE_COUNT:-200}
+      OCR_ENABLED: ${OCR_ENABLED:-true}
+      OCR_PRIMARY_ENGINE: ${OCR_PRIMARY_ENGINE:-rapidocr}
+      OCR_FALLBACK_ENGINE: ${OCR_FALLBACK_ENGINE:-tesseract}
+      OCR_MIN_CHARS_PER_PAGE: ${OCR_MIN_CHARS_PER_PAGE:-50}
+      DOCLING_SOFT_TIMEOUT_SECONDS: ${DOCLING_SOFT_TIMEOUT_SECONDS:-180}
+      DOCLING_HARD_TIMEOUT_SECONDS: ${DOCLING_HARD_TIMEOUT_SECONDS:-210}
+      PARSE_MAX_AUTO_RETRIES: ${PARSE_MAX_AUTO_RETRIES:-2}
+      STALE_PROCESSING_MINUTES: ${STALE_PROCESSING_MINUTES:-10}
+      AUTO_INDEX_AFTER_PARSE: ${AUTO_INDEX_AFTER_PARSE:-false}
+      LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
+      LLM_MODEL: ${LLM_MODEL:-gemini-3.5-flash-lite}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_TIMEOUT_SECONDS: ${GEMINI_TIMEOUT_SECONDS:-60}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-gemini}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-gemini-embedding-001}
+      EMBEDDING_DIMENSION: ${EMBEDDING_DIMENSION:-768}
+      EMBEDDING_DOC_TASK_TYPE: ${EMBEDDING_DOC_TASK_TYPE:-RETRIEVAL_DOCUMENT}
+      EMBEDDING_QUERY_TASK_TYPE: ${EMBEDDING_QUERY_TASK_TYPE:-RETRIEVAL_QUERY}
+    networks:
+      - internal
+      - egress
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.worker.celery_app:celery_app inspect ping --timeout=5 | grep -q OK"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "${WORKER_CPU_LIMIT:-2.0}"
+          memory: "${WORKER_MEMORY_LIMIT:-3g}"
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:?Set public HTTPS VITE_API_BASE_URL}
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    # Bind strictly to loopback; terminate TLS at the upstream reverse proxy / load balancer.
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-8080}:80"
+    networks:
+      - edge
+    healthcheck:
+      test: ["CMD-SHELL", "wget --spider -q http://127.0.0.1:80/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "${FRONTEND_CPU_LIMIT:-0.5}"
+          memory: "${FRONTEND_MEMORY_LIMIT:-256m}"
+
+networks:
+  # Fully isolated internal network for DB, Redis, and object storage (no outbound internet)
+  internal:
+    internal: true
+  # Outbound-only bridge for managed DB / AWS S3 / Gemini HTTPS calls (no published ports)
+  egress:
+  # Application entry network for upstream TLS reverse proxy routing
+  edge:
+
+volumes:
+  postgres_data:
+  redis_data:
+  seaweedfs_data:
+  docling_models_cache:

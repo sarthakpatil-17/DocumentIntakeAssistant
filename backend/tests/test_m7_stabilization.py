@@ -94,6 +94,7 @@ def test_production_config_accepts_hardened_settings():
         refresh_cookie_secure=True,
         cors_allowed_origins=["https://app.documind.example"],
         storage_bucket="documind-prod",
+        storage_use_iam=True,
         llm_provider="mock",
         embedding_provider="mock",
     )

@@ -43,6 +43,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 def create_app() -> FastAPI:
     settings = get_settings()
     configure_logging(settings.log_level)
+    is_production = settings.app_env == "production"
 
     application = FastAPI(
         title=settings.app_name,
@@ -53,6 +54,9 @@ def create_app() -> FastAPI:
         ),
         version=settings.app_version,
         lifespan=lifespan,
+        docs_url=None if is_production else "/docs",
+        redoc_url=None if is_production else "/redoc",
+        openapi_url=None if is_production else "/openapi.json",
     )
 
     application.add_middleware(

@@ -3,9 +3,11 @@ from uuid import UUID
 
 from celery import Celery
 from celery.exceptions import SoftTimeLimitExceeded
+from celery.signals import setup_logging, worker_init
 
 from app.core.config import get_settings
 from app.core.database import get_session_factory
+from app.core.logging import configure_logging
 from app.services.document_indexing import (
     _record_indexing_failure_or_retry,
     enqueue_document_index,
@@ -22,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 def create_celery_app() -> Celery:
     settings = get_settings()
+    settings.validate_production_config()
     broker = settings.effective_celery_broker_url or "redis://localhost:6379/0"
     backend = settings.effective_celery_result_backend or broker
 
@@ -50,6 +53,28 @@ def create_celery_app() -> Celery:
 
 
 celery_app = create_celery_app()
+
+
+@setup_logging.connect
+def _configure_celery_json_logging(**_kwargs) -> None:
+    """Keep Celery worker logs on the app's allowlisted structured JSON formatter."""
+    configure_logging(get_settings().log_level)
+
+
+@worker_init.connect
+def _validate_worker_production_config(**_kwargs) -> None:
+    """Fail fast on unsafe production settings when a Celery worker starts."""
+    settings = get_settings()
+    settings.validate_production_config()
+    logger.info(
+        "Celery worker starting",
+        extra={
+            "app_env": settings.app_env,
+            "llm_provider": settings.llm_provider,
+            "llm_model": settings.llm_model if settings.llm_provider == "gemini" else "mock",
+            "event": "worker.startup",
+        },
+    )
 
 
 @celery_app.task(name="documind.health.ping")
