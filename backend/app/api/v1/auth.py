@@ -138,7 +138,13 @@ def _unauthorized_and_clear_refresh_cookie(detail: str) -> JSONResponse:
         status_code=status.HTTP_401_UNAUTHORIZED,
         content={"detail": detail},
     )
-    resp.delete_cookie(key=settings.refresh_cookie_name, path="/api/v1/auth")
+    resp.delete_cookie(
+        key=settings.refresh_cookie_name,
+        path="/api/v1/auth",
+        httponly=True,
+        secure=settings.refresh_cookie_secure,
+        samesite=settings.refresh_cookie_samesite,
+    )
     return resp
 
 
@@ -399,7 +405,13 @@ def logout(
     )
     db.commit()
 
-    response.delete_cookie(key=settings.refresh_cookie_name, path="/api/v1/auth")
+    response.delete_cookie(
+        key=settings.refresh_cookie_name,
+        path="/api/v1/auth",
+        httponly=True,
+        secure=settings.refresh_cookie_secure,
+        samesite=settings.refresh_cookie_samesite,
+    )
     response.status_code = status.HTTP_204_NO_CONTENT
     return response
 

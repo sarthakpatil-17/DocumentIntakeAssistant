@@ -10,8 +10,8 @@ export function DashboardPage() {
       <div>
         <h1 className="text-2xl font-bold tracking-tight text-slate-950">Workspace Overview</h1>
         <p className="mt-1 text-sm text-slate-500">
-          Milestone 1 foundation: authenticated workspace isolation, RBAC, audit logging, and
-          storage setup.
+          Legal and contract document intelligence with workspace isolation, RBAC, audit logging,
+          async parsing, hybrid search, and evidence-grounded AI workflows.
         </p>
       </div>
 
@@ -50,7 +50,8 @@ export function DashboardPage() {
             <CardTitle>{workspaces.length}</CardTitle>
           </CardHeader>
           <CardContent className="text-xs text-slate-500">
-            Document ingestion, OCR, LangGraph extraction, and review arrive in Milestones 2–6.
+            Use Documents, Search, and Q&amp;A to upload, parse, index, compare, and analyze
+            workspace contracts.
           </CardContent>
         </Card>
       </div>

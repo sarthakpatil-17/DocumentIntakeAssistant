@@ -12,16 +12,24 @@ const API_BASE_URL = (
  * @returns {Promise<Object>}
  */
 export async function sendMessage(message, sessionId = null) {
-  const response = await fetch(`${API_BASE_URL}/api/legacy/chat`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      message,
-      session_id: sessionId,
-    }),
-  });
+  let response;
+  try {
+    response = await fetch(`${API_BASE_URL}/api/legacy/chat`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "ngrok-skip-browser-warning": "true",
+      },
+      body: JSON.stringify({
+        message,
+        session_id: sessionId,
+      }),
+    });
+  } catch {
+    throw new Error(
+      "Unable to reach the backend server. Please verify the API is online and accessible."
+    );
+  }
 
   let data;
 

@@ -24,6 +24,25 @@ import type {
 } from "@/lib/types";
 import { resolveUploadMimeType } from "@/lib/format";
 
+const NGROK_SKIP_WARNING_HEADER = "ngrok-skip-browser-warning";
+
+function buildApiHeaders(
+  init?: HeadersInit,
+  options: { contentType?: string; includeAuth?: boolean } = {}
+): Headers {
+  const headers = new Headers(init);
+  if (!headers.has(NGROK_SKIP_WARNING_HEADER)) {
+    headers.set(NGROK_SKIP_WARNING_HEADER, "true");
+  }
+  if (options.contentType && !headers.has("Content-Type")) {
+    headers.set("Content-Type", options.contentType);
+  }
+  if (options.includeAuth && inMemoryAccessToken && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${inMemoryAccessToken}`);
+  }
+  return headers;
+}
+
 const API_BASE_URL = (
   import.meta.env.VITE_API_BASE_URL ||
   (import.meta.env.DEV ? "http://127.0.0.1:8000" : "")
@@ -90,7 +109,7 @@ async function executeSharedRefresh(): Promise<AuthTokenResponse | null> {
         const res = await fetch(`${API_BASE_URL}/api/v1/auth/refresh`, {
           method: "POST",
           credentials: "include",
-          headers: { "Content-Type": "application/json" },
+          headers: buildApiHeaders(undefined, { contentType: "application/json" }),
           body: JSON.stringify({}),
         });
         if (!res.ok) {
@@ -125,19 +144,28 @@ export async function apiFetch<T>(
   options: RequestInit = {},
   retryOnUnauthorized = true
 ): Promise<T> {
-  const headers = new Headers(options.headers);
-  if (options.body && !(options.body instanceof FormData) && !headers.has("Content-Type")) {
-    headers.set("Content-Type", "application/json");
-  }
-  if (inMemoryAccessToken && !headers.has("Authorization")) {
-    headers.set("Authorization", `Bearer ${inMemoryAccessToken}`);
-  }
-
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    ...options,
-    headers,
-    credentials: "include",
+  const headers = buildApiHeaders(options.headers, {
+    contentType:
+      options.body && !(options.body instanceof FormData)
+        ? "application/json"
+        : undefined,
+    includeAuth: true,
   });
+
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      ...options,
+      headers,
+      credentials: "include",
+    });
+  } catch {
+    throw new ApiError(
+      "Unable to reach the backend server. Please verify the API is online and accessible.",
+      0,
+      "NETWORK_ERROR"
+    );
+  }
 
   if (response.status === 401 && retryOnUnauthorized && !path.startsWith("/api/v1/auth/")) {
     const newToken = await tryRefreshAccessToken();
@@ -226,6 +254,7 @@ function sendXhrUpload(
     const xhr = new XMLHttpRequest();
     xhr.open("POST", url);
     xhr.withCredentials = true;
+    xhr.setRequestHeader(NGROK_SKIP_WARNING_HEADER, "true");
     if (inMemoryAccessToken) {
       xhr.setRequestHeader("Authorization", `Bearer ${inMemoryAccessToken}`);
     }
@@ -387,14 +416,21 @@ export const documentsApi = {
     fallbackFilename: string
   ): Promise<void> {
     const path = `/api/v1/workspaces/${workspaceId}/documents/${documentId}/versions/${versionId}/file`;
-    const runFetch = () =>
-      fetch(`${API_BASE_URL}${path}`, {
-        method: "GET",
-        credentials: "include",
-        headers: inMemoryAccessToken
-          ? { Authorization: `Bearer ${inMemoryAccessToken}` }
-          : undefined,
-      });
+    const runFetch = async (): Promise<Response> => {
+      try {
+        return await fetch(`${API_BASE_URL}${path}`, {
+          method: "GET",
+          credentials: "include",
+          headers: buildApiHeaders(undefined, { includeAuth: true }),
+        });
+      } catch {
+        throw new ApiError(
+          "Unable to reach the backend server. Please verify the API is online and accessible.",
+          0,
+          "NETWORK_ERROR"
+        );
+      }
+    };
 
     let response = await runFetch();
     if (response.status === 401) {

@@ -48,9 +48,11 @@ def create_app() -> FastAPI:
     application = FastAPI(
         title=settings.app_name,
         description=(
-            "DocuMind AI backend (Milestone 1 foundation: auth, RBAC, workspace isolation, "
-            "audit logging, SeaweedFS/S3 storage foundation). Legacy Personal Wishes intake "
-            "remains temporarily preserved at /api/legacy/chat."
+            "DocuMind AI Legal & Contract Document Intelligence Platform API "
+            "(authentication, RBAC, workspace isolation, document ingestion & OCR, "
+            "hybrid search, evidence-grounded RAG Q&A, structured extraction, contract "
+            "intelligence, document comparison, and audit logging). Legacy Personal Wishes "
+            "intake remains preserved at /api/legacy/chat."
         ),
         version=settings.app_version,
         lifespan=lifespan,
@@ -63,8 +65,13 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=settings.cors_allowed_origins,
         allow_credentials=True,
-        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "X-Request-ID",
+            "ngrok-skip-browser-warning",
+        ],
     )
 
     @application.middleware("http")
